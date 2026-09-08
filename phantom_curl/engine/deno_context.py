@@ -12,7 +12,8 @@ import json
 import deno
 import os
 import subprocess
-from typing import Any, Callable
+
+from typing import Any, Callable, Optional
 
 from phantom_curl.exceptions import JSRuntimeError, EngineInitError
 
@@ -55,7 +56,7 @@ class DenoContext:
 
         # Start Deno subprocess
         try:
-            self._process = subprocess.Popen(
+            self._process: Optional[subprocess.Popen[str]] = subprocess.Popen(
                 [self.deno_bin, "run", "--allow-all", runtime_path],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -99,8 +100,11 @@ class DenoContext:
 
         try:
             request_json = json.dumps(request) + "\n"
-            self._process.stdin.write(request_json)
-            self._process.stdin.flush()
+            if self._process is not None and self._process.stdin is not None:
+                self._process.stdin.write(request_json)
+                self._process.stdin.flush()
+            else:
+                raise JSRuntimeError("Deno process is not running or stdin is closed")
         except Exception as e:
             raise JSRuntimeError(
                 f"Failed to send request to Deno: {e}",
@@ -109,6 +113,8 @@ class DenoContext:
 
         # Read response from Deno
         try:
+            if self._process is None or self._process.stdout is None:
+                raise JSRuntimeError("Deno process is not running or stdin is closed")
             response_line = self._process.stdout.readline()
             if not response_line:
                 raise JSRuntimeError(
@@ -141,6 +147,37 @@ class DenoContext:
             raise JSRuntimeError(
                 f"Unknown response type: {response['type']}",
                 source=code
+            )
+
+    def init_dom(self, html: str, url: str) -> None:
+        """Initialize DOM from HTML using Linkedom via Deno subprocess."""
+        request_id = self._request_id
+        self._request_id += 1
+
+        request = {"type": "initDOM", "html": html, "url": url, "id": request_id}
+
+        try:
+            request_json = json.dumps(request) + "\n"
+            self._process.stdin.write(request_json)
+            self._process.stdin.flush()
+        except Exception as e:
+            raise JSRuntimeError(f"Failed to send initDOM request: {e}") from e
+
+        try:
+            response_line = self._process.stdout.readline()
+            if not response_line:
+                raise JSRuntimeError("Deno subprocess closed during initDOM")
+
+            response = json.loads(response_line)
+        except json.JSONDecodeError as e:
+            raise JSRuntimeError(f"Invalid JSON response: {response_line}") from e
+        except Exception as e:
+            raise JSRuntimeError(f"Failed to read initDOM response: {e}") from e
+
+        if response["type"] == "error":
+            raise JSRuntimeError(
+                f"DOM initialization failed: {response['message']}",
+                js_stack=response.get("stack")
             )
 
     def add_callable(self, func_name: str, function: Callable[..., Any]) -> None:
@@ -177,14 +214,18 @@ class DenoContext:
     def close(self) -> None:
         """Closes the Deno subprocess and releases resources."""
         if self._process:
-            self._process.stdin.close()
+            if self._process.stdin is not None:
+                self._process.stdin.close()
+            if self._process.stdout is not None:
+                self._process.stdout.close()
+
             self._process.terminate()
             self._process.wait(timeout=5)
-            self._process = None
+            self._process = None    # type: ignore[assignment]
 
     def __del__(self):
         """Cleanup on garbage collection."""
         try:
             self.close()
-        except:
-            pass
+        except Exception:
+            pass 

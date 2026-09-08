@@ -1,40 +1,43 @@
 /**
  * IPC Protocol Handler
- *
  * Handles communication between Python and Deno runtime.
  */
 
-// Types requests from Python
 interface EvalRequest {
-    type: "eval";
-    code: string;
-    id: number;
+  type: "eval";
+  code: string;
+  id: number;
 }
 
-// Types responses to Python
+interface InitDOMRequest {
+  type: "initDOM";
+  html: string;
+  url: string;
+  id: number;
+}
+
 interface ResultResponse {
-    type: "result";
-    value: unknown;
-    id: number;
+  type: "result";
+  value: unknown;
+  id: number;
 }
 
 interface ErrorResponse {
-    type: "error";
-    message: string;
-    stack?: string;
-    id: number;
+  type: "error";
+  message: string;
+  stack?: string;
+  id: number;
 }
 
-type Request = EvalRequest;
+type Request = EvalRequest | InitDOMRequest;
 type Response = ResultResponse | ErrorResponse;
 
-/** 
- * Handles incoming requests from Python and returns appropriate responses.
-*/
 export async function handleRequest(request: Request): Promise<Response> {
   switch (request.type) {
     case "eval":
       return handleEval(request);
+    case "initDOM":
+      return await handleInitDOM(request);
     default:
       return {
         type: "error",
@@ -44,15 +47,40 @@ export async function handleRequest(request: Request): Promise<Response> {
   }
 }
 
-/**
- * Evaluates JavaScript code received from Python and returns the result or an error response.
- */
 function handleEval(request: EvalRequest): ResultResponse | ErrorResponse {
   try {
     const result = (0, eval)(request.code);
     return {
       type: "result",
       value: serializeValue(result),
+      id: request.id,
+    };
+  } catch (error) {
+    return {
+      type: "error",
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+      id: request.id,
+    };
+  }
+}
+
+async function handleInitDOM(request: InitDOMRequest): Promise<ResultResponse | ErrorResponse> {
+  try {
+    const { parseHTML } = await import("npm:linkedom@0.18.5");
+
+    const { document, window, navigator } = parseHTML(request.html, {
+      url: request.url,
+    });
+
+    (globalThis as any).document = document;
+    (globalThis as any).window = window;
+    (globalThis as any).navigator = navigator;
+    (globalThis as any).location = window.location;
+
+    return {
+      type: "result",
+      value: null,
       id: request.id,
     };
   } catch (error) {
@@ -77,7 +105,7 @@ function serializeValue(value: unknown): unknown {
   ) {
     return value;
   }
-  
+
   if (Array.isArray(value)) {
     return value.map(serializeValue);
   }
