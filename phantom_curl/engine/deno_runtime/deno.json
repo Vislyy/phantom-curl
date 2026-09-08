@@ -1,0 +1,10 @@
+{
+  "tasks": {
+    "dev": "deno run --allow-all runtime.ts",
+    "test": "deno test --allow-all"
+  },
+  "compilerOptions": {
+    "strict": true,
+    "lib": ["esnext", "dom"]
+  }
+}
