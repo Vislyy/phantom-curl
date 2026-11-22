@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 from typing import Optional
 
-from phantom_curl.engine.context import JSContext
+from phantom_curl.engine.deno_context import DenoContext
 
 
 class TimerBridge:
     """Install JavaScript timer APIs and expose due callbacks to ``Page``."""
 
-    def __init__(self, context: JSContext) -> None:
+    def __init__(self, context: DenoContext) -> None:
         self._context = context
         self._context.eval(
             """

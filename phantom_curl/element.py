@@ -15,7 +15,7 @@ from typing import Any, Callable, Optional, TYPE_CHECKING, TypeVar
 from phantom_curl.exceptions import StaleElementError
 
 if TYPE_CHECKING:
-    from phantom_curl.engine.context import JSContext
+    from phantom_curl.engine.deno_context import DenoContext
     from phantom_curl.page import Page
 
 
@@ -55,7 +55,7 @@ class Element:
     def __init__(
         self,
         page: "Page",
-        context: "JSContext",
+        context: "DenoContext",
         handle_id: str,
         generation: int,
         selector: str,
