@@ -6,7 +6,7 @@ import json
 import re
 from urllib.parse import urljoin, urlsplit
 
-from phantom_curl.engine.context import JSContext
+from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.exceptions import InterceptorError, JSRuntimeError
 from phantom_curl.models import OriginPolicy
 from phantom_curl.network.session import NetworkSession
@@ -64,7 +64,7 @@ class ModuleLoader:
 
     def __init__(
         self,
-        context: JSContext,
+        context: DenoContext,
         session: NetworkSession,
         page_url: str,
         origin_policy: OriginPolicy,
