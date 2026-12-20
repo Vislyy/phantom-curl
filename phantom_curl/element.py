@@ -3,7 +3,7 @@ phantom_curl.element
 ====================
 
 Defines the Element class — a proxy representation of a live DOM node
-inside the Linkedom / JS execution context.
+inside the Linkedom / Deno execution context.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ class Element:
     A proxy object representing a single DOM element node inside a Page's
     live JavaScript context.
 
-    Element allows reading properties (`text`, `inner_html`, `outer_html`),
+    Element allows reading properties (`text`, `inner_html`, `html`),
     retrieving attributes (`get_attribute`), and triggering interactive
     actions like `click()` or `type()`.
     """
@@ -66,7 +66,7 @@ class Element:
         global node registry under `handle_id`.
 
         Args:
-            context: The JSContext owning the loaded document.
+            context: The DenoContext owning the loaded document.
             handle_id: The unique string handle identifying the node in
                 `globalThis.__phantom_elements[handle_id]`.
         """
@@ -84,8 +84,7 @@ class Element:
         """
         Returns the text content of this element (equivalent to JS `textContent`).
         """
-        js = f"globalThis.__phantom_elements[{self._handle_id!r}] ? globalThis.__phantom_elements[{self._handle_id!r}].textContent : ''"
-        res = self._context.eval(js)
+        res = self._context.eval(f"globalThis.__phantom_element_text({json.dumps(self._handle_id)})")
         return str(res) if res is not None else ""
 
     @property
@@ -94,8 +93,7 @@ class Element:
         """
         Returns the inner HTML of this element (equivalent to JS `innerHTML`).
         """
-        js = f"globalThis.__phantom_elements[{self._handle_id!r}] ? globalThis.__phantom_elements[{self._handle_id!r}].innerHTML : ''"
-        res = self._context.eval(js)
+        res = self._context.eval(f"globalThis.__phantom_element_inner_html({json.dumps(self._handle_id)})")
         return str(res) if res is not None else ""
 
     @property
@@ -104,66 +102,19 @@ class Element:
         """
         Returns the outer HTML serialization of this element (equivalent to JS `outerHTML`).
         """
-        js = f"globalThis.__phantom_elements[{self._handle_id!r}] ? globalThis.__phantom_elements[{self._handle_id!r}].outerHTML : ''"
-        res = self._context.eval(js)
+        res = self._context.eval(f"globalThis.__phantom_element_outer_html({json.dumps(self._handle_id)})")
         return str(res) if res is not None else ""
 
     @property
     @_ensure_valid
     def attrs(self) -> dict[str, str]:
         """Return a copy of the element's attributes keyed by attribute name."""
-        js = f"""
-        (function() {{
-            const element = globalThis.__phantom_elements[{json.dumps(self._handle_id)}];
-            if (!element) return "{{}}";
-            const attributes = Object.fromEntries(
-                element.getAttributeNames().map(name => [name, element.getAttribute(name)])
-            );
-            return JSON.stringify(attributes);
-        }})()
-        """
-        res = self._context.eval(js)
+        res = self._context.eval(f"globalThis.__phantom_element_attrs({json.dumps(self._handle_id)})")
         return json.loads(res) if res is not None else {}
 
     @property
     def _is_valid(self) -> bool:
         return self._generation == self._page._generation
-
-    def _create_event_script(
-        self,
-        event_type: str,
-        **kwargs: Any,
-    ) -> str:
-        js = f"""
-        (() => {{
-            const elem = globalThis.__phantom_elements[{json.dumps(self._handle_id)}];
-            if (!elem) return false;
-
-            const win = (elem.ownerDocument && elem.ownerDocument.defaultView) || globalThis;
-            const EventCtor = win.Event || globalThis.Event;
-            let event;
-
-            if (EventCtor) {{
-                event = new EventCtor({json.dumps(event_type)}, {{
-                    bubbles: {str(kwargs.get("bubbles", True)).lower()},
-                    cancelable: {str(kwargs.get("cancelable", True)).lower()}
-                }});
-            }} else if (elem.ownerDocument && typeof elem.ownerDocument.createEvent === 'function') {{
-                event = elem.ownerDocument.createEvent('Event');
-                event.initEvent(
-                    {json.dumps(event_type)},
-                    {str(kwargs.get("bubbles", True)).lower()},
-                    {str(kwargs.get("cancelable", True)).lower()}
-                );
-            }} else {{
-                return false;
-            }}
-
-            return elem.dispatchEvent(event);
-        }})()
-        """
-
-        return js
 
     @_ensure_valid
     def get_attribute(self, name: str) -> Optional[str]:
@@ -172,16 +123,11 @@ class Element:
         does not exist.
 
         Args:
-            name: The attribute name (e.g. ' href', 'class', 'value').
+            name: The attribute name (e.g. 'href', 'class', 'value').
         """
-        js = f"""
-        (function() {{
-            const elem = globalThis.__phantom_elements[{self._handle_id!r}];
-            if (!elem || typeof elem.getAttribute !== 'function') return null;
-            return elem.hasAttribute({name!r}) ? elem.getAttribute({name!r}) : null;
-        }})()
-        """
-        result = self._context.eval(js)
+        result = self._context.eval(
+            f"globalThis.__phantom_element_get_attribute({json.dumps(self._handle_id)}, {json.dumps(name)})"
+        )
         return str(result) if result is not None else None
 
     @_ensure_valid
@@ -196,163 +142,7 @@ class Element:
         submission default action. Links targeting another browsing context,
         downloads, and unsupported form modes are left to the caller.
         """
-        js = f"""
-        (function() {{
-            const elem = globalThis.__phantom_elements[{self._handle_id!r}];
-            if (!elem) return;
-
-            const win = (elem.ownerDocument && elem.ownerDocument.defaultView) || globalThis;
-            const EventCtor = win.MouseEvent || win.Event || globalThis.Event;
-            if (!EventCtor) return;
-
-            const event = new EventCtor('click', {{ bubbles: true, cancelable: true }});
-            const wasHandled = elem.dispatchEvent(event);
-            if (!wasHandled || event.defaultPrevented) return;
-
-            const closestForm = function (node) {{
-                let current = node;
-                while (current && current.nodeType === 1) {{
-                    if (String(current.tagName).toLowerCase() === 'form') {{
-                        return current;
-                    }}
-                    current = current.parentElement;
-                }}
-                return null;
-            }};
-            const setChecked = function (control, value) {{
-                control.checked = value;
-                if (value) {{
-                    control.setAttribute('checked', '');
-                }} else {{
-                    control.removeAttribute('checked');
-                }}
-            }};
-            const elementTag = String(elem.tagName).toLowerCase();
-            const elementType = String(elem.getAttribute('type') || '').toLowerCase();
-            if (elementTag === 'input' && (elementType === 'checkbox' || elementType === 'radio')) {{
-                const wasChecked = Boolean(elem.checked) || elem.hasAttribute('checked');
-                if (elementType === 'checkbox') {{
-                    setChecked(elem, !wasChecked);
-                }} else if (!wasChecked) {{
-                    const groupName = elem.getAttribute('name');
-                    const form = closestForm(elem);
-                    if (groupName) {{
-                        for (const candidate of elem.ownerDocument.querySelectorAll('input')) {{
-                            const candidateType = String(candidate.getAttribute('type') || '').toLowerCase();
-                            if (
-                                candidate !== elem
-                                && candidateType === 'radio'
-                                && candidate.getAttribute('name') === groupName
-                                && closestForm(candidate) === form
-                            ) {{
-                                setChecked(candidate, false);
-                            }}
-                        }}
-                    }}
-                    setChecked(elem, true);
-                }}
-
-                if (Boolean(elem.checked) !== wasChecked) {{
-                    elem.dispatchEvent(new EventCtor('input', {{ bubbles: true }}));
-                    elem.dispatchEvent(new EventCtor('change', {{ bubbles: true }}));
-                }}
-            }}
-
-            let anchor = elem;
-            while (anchor && anchor.nodeType === 1) {{
-                if (String(anchor.tagName).toLowerCase() === 'a') {{
-                    break;
-                }}
-                anchor = anchor.parentElement;
-            }}
-
-            if (anchor) {{
-                if (!anchor.hasAttribute('href') || anchor.hasAttribute('download')) {{
-                    return;
-                }}
-
-                const target = anchor.getAttribute('target');
-                if (target && target.toLowerCase() !== '_self') {{
-                    return;
-                }}
-
-                globalThis.location.href = anchor.getAttribute('href');
-                return;
-            }}
-
-            let submitter = elem;
-            while (submitter && submitter.nodeType === 1) {{
-                const tagName = String(submitter.tagName).toLowerCase();
-                const type = String(submitter.getAttribute('type') || '').toLowerCase();
-                const isSubmitButton = tagName === 'button' && (type === '' || type === 'submit');
-                const isSubmitInput = tagName === 'input' && (type === 'submit' || type === 'image');
-                if (isSubmitButton || isSubmitInput) {{
-                    break;
-                }}
-                submitter = submitter.parentElement;
-            }}
-
-            if (!submitter) {{
-                return;
-            }}
-
-            const form = closestForm(submitter);
-            if (!form) {{
-                return;
-            }}
-
-            const submitEvent = new EventCtor('submit', {{ bubbles: true, cancelable: true }});
-            const wasSubmitted = form.dispatchEvent(submitEvent);
-            if (!wasSubmitted || submitEvent.defaultPrevented) {{
-                return;
-            }}
-
-            const formTarget = submitter.getAttribute('formtarget') || form.getAttribute('target');
-            if (formTarget && formTarget.toLowerCase() !== '_self') {{
-                return;
-            }}
-
-            const method = String(
-                submitter.getAttribute('formmethod') || form.getAttribute('method') || 'get'
-            ).toLowerCase();
-            if (method !== 'get') {{
-                return;
-            }}
-
-            const formAction = submitter.getAttribute('formaction') || form.getAttribute('action') || location.href;
-            const targetUrl = new URL(formAction, location.href);
-            const parameters = new URLSearchParams();
-            const controls = form.querySelectorAll('[name]');
-            for (let index = 0; index < controls.length; index += 1) {{
-                const control = controls[index];
-                if (control.hasAttribute('disabled')) {{
-                    continue;
-                }}
-
-                const controlTag = String(control.tagName).toLowerCase();
-                const controlType = String(control.getAttribute('type') || '').toLowerCase();
-                if (
-                    (controlTag === 'button' || controlType === 'submit' || controlType === 'image')
-                    && control !== submitter
-                ) {{
-                    continue;
-                }}
-                if (controlType === 'button' || controlType === 'reset' || controlType === 'file') {{
-                    continue;
-                }}
-                const isChecked = Boolean(control.checked) || control.hasAttribute('checked');
-                if ((controlType === 'checkbox' || controlType === 'radio') && !isChecked) {{
-                    continue;
-                }}
-
-                parameters.append(control.getAttribute('name'), String(control.value || ''));
-            }}
-
-            targetUrl.search = parameters.toString() ? '?' + parameters.toString() : '';
-            globalThis.location.href = targetUrl.href;
-        }})()
-        """
-        self._context.eval(js)
+        self._context.eval(f"globalThis.__phantom_element_click({json.dumps(self._handle_id)});")
         self._page.run_event_loop()
 
     @_ensure_valid
@@ -362,47 +152,9 @@ class Element:
         Dispatches standard input, change, and blur events compatible with
         LinkeDOM, then drains immediate page tasks queued by listeners.
         """
-        safe_text = json.dumps(text)
-
-        js = f"""
-        (function() {{
-            const elem = globalThis.__phantom_elements[{self._handle_id!r}];
-            if (!elem) return;
-
-            const valToSet = {safe_text};
-            
-            const win = (elem.ownerDocument && elem.ownerDocument.defaultView) || globalThis;
-            const proto = Object.getPrototypeOf(elem);
-            const valueSetter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-
-            if (valueSetter) {{
-                valueSetter.call(elem, valToSet);
-            }} else {{
-                elem.value = valToSet;
-            }}
-
-            // Dispatch standard input/change events
-            const EventCtor = win.Event || globalThis.Event;
-
-            const dispatchEventByName = function(eventName) {{
-                try {{
-                    if (EventCtor) {{
-                        const evt = new EventCtor(eventName, {{ bubbles: true, cancelable: true }});
-                        elem.dispatchEvent(evt);
-                    }} else if (elem.ownerDocument && typeof elem.ownerDocument.createEvent === 'function') {{
-                        const evt = elem.ownerDocument.createEvent('Event');
-                        evt.initEvent(eventName, true, true);
-                        elem.dispatchEvent(evt);
-                    }}
-                }} catch (e) {{}}
-            }};
-
-            dispatchEventByName('input');
-            dispatchEventByName('change');
-            dispatchEventByName('blur');
-        }})()
-        """
-        self._context.eval(js)
+        self._context.eval(
+            f"globalThis.__phantom_element_type({json.dumps(self._handle_id)}, {json.dumps(text)});"
+        )
         self._page.run_event_loop()
 
     @_ensure_valid
@@ -414,13 +166,13 @@ class Element:
         cancelable: bool = True,
     ) -> bool:
         """Dispatch an event and drain immediate page tasks queued by listeners."""
-        script = self._create_event_script(
-            event_type,
-            bubbles=bubbles,
-            cancelable=cancelable
+        script_result = bool(
+            self._context.eval(
+                "globalThis.__phantom_element_dispatch_event("
+                f"{json.dumps(self._handle_id)}, {json.dumps(event_type)}, "
+                f"{json.dumps(bubbles)}, {json.dumps(cancelable)}"
+                ")"
+            )
         )
-
-        script_result = bool(self._context.eval(script))
         self._page.run_event_loop()
-
         return script_result

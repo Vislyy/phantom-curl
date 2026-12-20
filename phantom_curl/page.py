@@ -30,7 +30,7 @@ from urllib.parse import urljoin, urlsplit
 from phantom_curl.bridge.interceptor import FetchInterceptor
 from phantom_curl.bridge.event_loop import TimerBridge
 from phantom_curl.bridge.module_loader import ModuleLoader
-from phantom_curl.engine.context import JSContext
+from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.engine.dom_builder import DOMBuilder
 from phantom_curl.element import Element
 from phantom_curl.models import OriginPolicy, Response
@@ -85,11 +85,13 @@ class Page:
         self._session = session
         self._stealth_config = session.stealth_config
         self._origin_policy = origin_policy or OriginPolicy()
+        self._context_instance: Optional[DenoContext] = None
+        self._dom_builder_instance: Optional[DOMBuilder] = None
         self._fetch_interceptor: Optional[FetchInterceptor] = None
         self._module_loader: Optional[ModuleLoader] = None
         self._timer_bridge: Optional[TimerBridge] = None
         self._automatic_navigation_depth = 0
-        self._reset_runtime()
+        self._closed = False
 
         self._generation = 0
         self._executed_scripts_ids: set[str] = set()
@@ -102,6 +104,50 @@ class Page:
         self.url: Optional[str] = None
         self.origin: str = ""
         self.referrer: str = ""
+
+    @property
+    def _context(self) -> DenoContext:
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        if self._context_instance is None:
+            self._reset_runtime()
+        assert self._context_instance is not None
+        return self._context_instance
+
+    @property
+    def _dom_builder(self) -> DOMBuilder:
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        if self._dom_builder_instance is None:
+            self._reset_runtime()
+        assert self._dom_builder_instance is not None
+        return self._dom_builder_instance
+
+    def _close_runtime(self) -> None:
+        if self._context_instance is not None:
+            self._context_instance.close()
+            self._context_instance = None
+        self._dom_builder_instance = None
+        self._fetch_interceptor = None
+        self._module_loader = None
+        self._timer_bridge = None
+
+    def close(self) -> None:
+        """Close the underlying Deno runtime and mark this page as closed."""
+        self._closed = True
+        self._close_runtime()
+
+    def __enter__(self) -> Page:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @property
     def html(self) -> str:
@@ -139,13 +185,14 @@ class Page:
         return self.response is not None
         
     def _reset_runtime(self) -> None:
-        """Create a fresh JS environment for each navigation."""
-        self._context = JSContext()
-        self._fetch_interceptor = None
-        self._module_loader = None
-        self._timer_bridge = None
-        self._dom_builder = DOMBuilder(
-            self._context,
+        """Close any previous JS environment and create a fresh one."""
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        self._close_runtime()
+        context = DenoContext()
+        self._context_instance = context
+        self._dom_builder_instance = DOMBuilder(
+            context,
             navigator_languages=self._stealth_config.languages,
         )
         self._executed_scripts_ids = set()
@@ -160,547 +207,30 @@ class Page:
             self.url,
             self._origin_policy,
         )
-        self._context.eval(
-            """
-            globalThis.__phantom_pending_fetches = [];
-            globalThis.__phantom_fetch_resolvers = Object.create(null);
-            globalThis.__phantom_fetch_id = 0;
-
-            globalThis.__phantom_take_fetches = function () {
-                const pending = globalThis.__phantom_pending_fetches;
-                globalThis.__phantom_pending_fetches = [];
-                return JSON.stringify(pending);
-            };
-
-            globalThis.__phantom_complete_fetch = function (id, resultJson) {
-                const resolver = globalThis.__phantom_fetch_resolvers[id];
-                delete globalThis.__phantom_fetch_resolvers[id];
-                if (!resolver) {
-                    return;
-                }
-                cleanupFetchAbort(resolver);
-
-                const result = JSON.parse(resultJson);
-                if (result.error) {
-                    resolver.reject(new TypeError(result.error));
-                    return;
-                }
-
-                const body = result.text;
-                resolver.resolve({
-                    ok: result.ok,
-                    status: result.status,
-                    url: result.url,
-                    headers: new Headers(result.headers),
-                    text: function () { return Promise.resolve(body); },
-                    json: function () {
-                        try {
-                            return Promise.resolve(JSON.parse(body));
-                        } catch (error) {
-                            return Promise.reject(error);
-                        }
-                    }
-                });
-            };
-
-            function serializeFetchHeaders(headers) {
-                if (!(headers instanceof Headers)) {
-                    return headers;
-                }
-
-                const serialized = Object.create(null);
-                for (const [name, value] of headers) {
-                    serialized[name] = value;
-                }
-                return serialized;
-            }
-
-            function hasFetchHeader(headers, name) {
-                const targetName = String(name).toLowerCase();
-                return Object.keys(headers).some(function (headerName) {
-                    return headerName.toLowerCase() === targetName;
-                });
-            }
-
-            function escapeFormDataName(name) {
-                return String(name).replace(/\\r/g, '%0D').replace(/\\n/g, '%0A').replace(/"/g, '%22');
-            }
-
-            function serializeFormData(formData, headers) {
-                const boundary = '----PhantomCurlFormBoundary' + Math.random().toString(16).slice(2);
-                const chunks = [];
-                for (const [name, value] of formData) {
-                    chunks.push(
-                        '--' + boundary + '\\r\\n'
-                        + 'Content-Disposition: form-data; name="' + escapeFormDataName(name) + '"\\r\\n\\r\\n'
-                        + value + '\\r\\n'
-                    );
-                }
-                chunks.push('--' + boundary + '--\\r\\n');
-
-                const formHeaders = Object.create(null);
-                for (const headerName of Object.keys(headers)) {
-                    formHeaders[headerName] = headers[headerName];
-                }
-                if (!hasFetchHeader(formHeaders, 'Content-Type')) {
-                    formHeaders['content-type'] = 'multipart/form-data; boundary=' + boundary;
-                }
-
-                return {body: chunks.join(''), headers: formHeaders};
-            }
-
-            function cleanupFetchAbort(resolver) {
-                if (resolver.signal && resolver.abortHandler) {
-                    resolver.signal.removeEventListener('abort', resolver.abortHandler);
-                }
-            }
-
-            globalThis.fetch = function fetch(input, init) {
-                return new Promise(function (resolve, reject) {
-                    if (typeof input !== 'string') {
-                        reject(new TypeError('PhantomCurl fetch requires a string URL'));
-                        return;
-                    }
-
-                    const options = init === undefined ? {} : init;
-                    if (options === null || typeof options !== 'object') {
-                        reject(new TypeError('PhantomCurl fetch options must be an object'));
-                        return;
-                    }
-
-                    const signal = options.signal === undefined || options.signal === null ? null : options.signal;
-                    if (signal !== null && !(signal instanceof AbortSignal)) {
-                        reject(new TypeError('PhantomCurl fetch signal must be an AbortSignal'));
-                        return;
-                    }
-                    if (signal !== null && signal.aborted) {
-                        reject(signal.reason);
-                        return;
-                    }
-
-                    const id = ++globalThis.__phantom_fetch_id;
-                    const method = options.method === undefined ? 'GET' : String(options.method);
-                    const rawHeaders = options.headers === undefined ? {} : options.headers;
-                    const headers = serializeFetchHeaders(rawHeaders);
-                    const rawBody = options.body === undefined ? null : options.body;
-                    const serializedFormData = rawBody instanceof FormData
-                        ? serializeFormData(rawBody, headers)
-                        : null;
-                    const body = serializedFormData === null ? rawBody : serializedFormData.body;
-                    const requestHeaders = serializedFormData === null ? headers : serializedFormData.headers;
-                    const abortHandler = function () {
-                        const pendingIndex = globalThis.__phantom_pending_fetches.findIndex(function (request) {
-                            return request.id === id;
-                        });
-                        if (pendingIndex !== -1) {
-                            globalThis.__phantom_pending_fetches.splice(pendingIndex, 1);
-                        }
-                        delete globalThis.__phantom_fetch_resolvers[id];
-                        reject(signal.reason);
-                    };
-                    globalThis.__phantom_fetch_resolvers[id] = {
-                        resolve: resolve,
-                        reject: reject,
-                        signal: signal,
-                        abortHandler: signal === null ? null : abortHandler
-                    };
-                    globalThis.__phantom_pending_fetches.push({
-                        id: id,
-                        url: input,
-                        method: method,
-                        headers: requestHeaders,
-                        body: body
-                    });
-                    if (signal !== null) {
-                        signal.addEventListener('abort', abortHandler, {once: true});
-                    }
-                });
-            };
-            """
-        )
+        self._context.eval("globalThis.__phantom_install_fetch();")
 
     def _install_xhr_bridge(self) -> None:
         """Expose the supported asynchronous XMLHttpRequest subset to page scripts."""
         if self._fetch_interceptor is None:
             return
 
-        self._context.eval(
-            """
-            globalThis.__phantom_pending_xhrs = [];
-            globalThis.__phantom_xhr_instances = Object.create(null);
-            globalThis.__phantom_xhr_id = 0;
-
-            globalThis.__phantom_take_xhrs = function () {
-                const pending = globalThis.__phantom_pending_xhrs;
-                globalThis.__phantom_pending_xhrs = [];
-                return JSON.stringify(pending);
-            };
-
-            function PhantomXMLHttpRequest() {
-                this.readyState = PhantomXMLHttpRequest.UNSENT;
-                this.status = 0;
-                this.statusText = '';
-                this.responseText = '';
-                this.response = '';
-                this.responseURL = '';
-                this.responseType = '';
-                this.onreadystatechange = null;
-                this.onload = null;
-                this.onerror = null;
-                this.onabort = null;
-                this._method = null;
-                this._url = null;
-                this._requestHeaders = Object.create(null);
-                this._responseHeaders = Object.create(null);
-                this._sent = false;
-                this._requestId = null;
-            }
-
-            PhantomXMLHttpRequest.UNSENT = 0;
-            PhantomXMLHttpRequest.OPENED = 1;
-            PhantomXMLHttpRequest.HEADERS_RECEIVED = 2;
-            PhantomXMLHttpRequest.LOADING = 3;
-            PhantomXMLHttpRequest.DONE = 4;
-
-            PhantomXMLHttpRequest.prototype.UNSENT = PhantomXMLHttpRequest.UNSENT;
-            PhantomXMLHttpRequest.prototype.OPENED = PhantomXMLHttpRequest.OPENED;
-            PhantomXMLHttpRequest.prototype.HEADERS_RECEIVED = PhantomXMLHttpRequest.HEADERS_RECEIVED;
-            PhantomXMLHttpRequest.prototype.LOADING = PhantomXMLHttpRequest.LOADING;
-            PhantomXMLHttpRequest.prototype.DONE = PhantomXMLHttpRequest.DONE;
-
-            PhantomXMLHttpRequest.prototype._dispatch = function (type) {
-                const handler = this['on' + type];
-                if (typeof handler === 'function') {
-                    handler.call(this, {type: type, target: this, currentTarget: this});
-                }
-            };
-
-            PhantomXMLHttpRequest.prototype._setReadyState = function (nextState) {
-                this.readyState = nextState;
-                this._dispatch('readystatechange');
-            };
-
-            PhantomXMLHttpRequest.prototype.open = function (method, url, async) {
-                if (async === false) {
-                    throw new TypeError('PhantomCurl XMLHttpRequest only supports asynchronous requests');
-                }
-
-                this._method = String(method);
-                this._url = String(url);
-                this.status = 0;
-                this.statusText = '';
-                this.responseText = '';
-                this.response = '';
-                this.responseURL = '';
-                this._requestHeaders = Object.create(null);
-                this._responseHeaders = Object.create(null);
-                this._sent = false;
-                this._requestId = null;
-                this._setReadyState(PhantomXMLHttpRequest.OPENED);
-            };
-
-            PhantomXMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-                if (this.readyState !== PhantomXMLHttpRequest.OPENED || this._sent) {
-                    throw new Error('setRequestHeader() requires an opened, unsent XMLHttpRequest');
-                }
-
-                const requestedName = String(name);
-                const existingName = Object.keys(this._requestHeaders).find(function (headerName) {
-                    return headerName.toLowerCase() === requestedName.toLowerCase();
-                });
-                const headerName = existingName === undefined ? requestedName : existingName;
-                const headerValue = String(value);
-                this._requestHeaders[headerName] = existingName === undefined
-                    ? headerValue
-                    : this._requestHeaders[headerName] + ', ' + headerValue;
-            };
-
-            PhantomXMLHttpRequest.prototype.send = function (body) {
-                if (this.readyState !== PhantomXMLHttpRequest.OPENED || this._sent) {
-                    throw new Error('send() requires an opened, unsent XMLHttpRequest');
-                }
-                if (body !== undefined && body !== null && typeof body !== 'string') {
-                    throw new TypeError('PhantomCurl XMLHttpRequest currently supports string request bodies only');
-                }
-
-                const id = ++globalThis.__phantom_xhr_id;
-                const headers = Object.create(null);
-                for (const name of Object.keys(this._requestHeaders)) {
-                    headers[name] = this._requestHeaders[name];
-                }
-                const hasContentType = Object.keys(headers).some(function (name) {
-                    return name.toLowerCase() === 'content-type';
-                });
-                if (typeof body === 'string' && !hasContentType) {
-                    headers['content-type'] = 'text/plain;charset=UTF-8';
-                }
-
-                this._sent = true;
-                this._requestId = id;
-                globalThis.__phantom_xhr_instances[id] = this;
-                globalThis.__phantom_pending_xhrs.push({
-                    id: id,
-                    url: this._url,
-                    method: this._method,
-                    headers: headers,
-                    body: body === undefined ? null : body,
-                });
-            };
-
-            PhantomXMLHttpRequest.prototype.abort = function () {
-                if (this._requestId !== null) {
-                    const pendingIndex = globalThis.__phantom_pending_xhrs.findIndex(function (request) {
-                        return request.id === this._requestId;
-                    }, this);
-                    if (pendingIndex !== -1) {
-                        globalThis.__phantom_pending_xhrs.splice(pendingIndex, 1);
-                    }
-                    delete globalThis.__phantom_xhr_instances[this._requestId];
-                }
-
-                this._requestId = null;
-                this._sent = false;
-                if (this.readyState !== PhantomXMLHttpRequest.UNSENT) {
-                    this._setReadyState(PhantomXMLHttpRequest.DONE);
-                    this._dispatch('abort');
-                }
-            };
-
-            PhantomXMLHttpRequest.prototype.getResponseHeader = function (name) {
-                if (this.readyState < PhantomXMLHttpRequest.HEADERS_RECEIVED) {
-                    return null;
-                }
-
-                const requestedName = String(name).toLowerCase();
-                const actualName = Object.keys(this._responseHeaders).find(function (headerName) {
-                    return headerName.toLowerCase() === requestedName;
-                });
-                return actualName === undefined ? null : this._responseHeaders[actualName];
-            };
-
-            PhantomXMLHttpRequest.prototype.getAllResponseHeaders = function () {
-                if (this.readyState < PhantomXMLHttpRequest.HEADERS_RECEIVED) {
-                    return null;
-                }
-                return Object.keys(this._responseHeaders)
-                    .map(function (name) { return name + ': ' + this._responseHeaders[name]; }, this)
-                    .join('\\r\\n');
-            };
-
-            globalThis.__phantom_complete_xhr = function (id, resultJson) {
-                const xhr = globalThis.__phantom_xhr_instances[id];
-                delete globalThis.__phantom_xhr_instances[id];
-                if (!xhr) {
-                    return;
-                }
-
-                xhr._requestId = null;
-                xhr._sent = false;
-                const result = JSON.parse(resultJson);
-                if (result.error) {
-                    xhr.status = 0;
-                    xhr.statusText = '';
-                    xhr.responseText = '';
-                    xhr.response = '';
-                    xhr._setReadyState(PhantomXMLHttpRequest.DONE);
-                    xhr._dispatch('error');
-                    return;
-                }
-
-                xhr.status = result.status;
-                xhr.statusText = '';
-                xhr.responseURL = result.url;
-                xhr._responseHeaders = result.headers;
-                xhr._setReadyState(PhantomXMLHttpRequest.HEADERS_RECEIVED);
-                xhr.responseText = result.text;
-                xhr.response = result.text;
-                xhr._setReadyState(PhantomXMLHttpRequest.LOADING);
-                xhr._setReadyState(PhantomXMLHttpRequest.DONE);
-                xhr._dispatch('load');
-            };
-
-            globalThis.XMLHttpRequest = PhantomXMLHttpRequest;
-            if (globalThis.window) {
-                globalThis.window.XMLHttpRequest = PhantomXMLHttpRequest;
-            }
-            """
-        )
+        self._context.eval("globalThis.__phantom_install_xhr();")
 
     def _install_navigation_bridge(self) -> None:
-        self._context.eval(
-            """
-            globalThis.__phantom_pending_navigations = [];
-            globalThis.__phantom_take_navigations = function () {
-                const pending = globalThis.__phantom_pending_navigations;
-                globalThis.__phantom_pending_navigations = [];
-                return JSON.stringify(pending)
-            }
-
-            const locationObject = globalThis.location;
-            let currentHref = locationObject.href;
-
-            globalThis.__phantom_set_location_for_history = function (value) {
-                const nextLocation = new URL(String(value), currentHref);
-                if (nextLocation.origin !== locationObject.origin) {
-                    throw new Error('PhantomCurl history only permits same-origin URLs');
-                }
-
-                currentHref = nextLocation.href;
-                locationObject.origin = nextLocation.origin;
-                locationObject.protocol = nextLocation.protocol;
-                locationObject.host = nextLocation.host;
-                locationObject.hostname = nextLocation.hostname;
-                locationObject.port = nextLocation.port;
-                locationObject.pathname = nextLocation.pathname;
-                locationObject.search = nextLocation.search;
-                locationObject.hash = nextLocation.hash;
-                return currentHref;
-            };
-
-            Object.defineProperty(locationObject, "href", {
-                configurable: true,
-                enumerable: true,
-                get() {
-                    return currentHref;
-                },
-                set(value) {
-                    currentHref = String(value);
-                    globalThis.__phantom_pending_navigations.push(currentHref);
-                }
-            });
-
-            locationObject.assign = function (value) {
-                locationObject.href = value;
-            };
-            locationObject.replace = function (value) {
-                locationObject.href = value;
-            };
-            """
-        )
+        """Install location navigation interception for page scripts."""
+        self._context.eval("globalThis.__phantom_install_navigation();")
 
     def _install_history_bridge(self) -> None:
         """Install the JSON-state subset of the History API for SPA routing."""
-        self._context.eval(
-            """
-            function cloneHistoryState(state) {
-                if (state === undefined) {
-                    return null;
-                }
-
-                const serialized = JSON.stringify(state);
-                if (serialized === undefined) {
-                    throw new TypeError('PhantomCurl history state must be JSON-serializable');
-                }
-                return JSON.parse(serialized);
-            }
-
-            const historyEntries = [{
-                state: null,
-                url: globalThis.location.href,
-            }];
-            let historyIndex = 0;
-            const historyObject = {
-                pushState: function (state, unused, url) {
-                    const nextState = cloneHistoryState(state);
-                    const nextUrl = arguments.length < 3 || url === undefined
-                        ? globalThis.location.href
-                        : globalThis.__phantom_set_location_for_history(url);
-
-                    historyEntries.splice(historyIndex + 1);
-                    historyEntries.push({state: nextState, url: nextUrl});
-                    historyIndex = historyEntries.length - 1;
-                },
-                replaceState: function (state, unused, url) {
-                    const nextState = cloneHistoryState(state);
-                    const nextUrl = arguments.length < 3 || url === undefined
-                        ? globalThis.location.href
-                        : globalThis.__phantom_set_location_for_history(url);
-
-                    historyEntries[historyIndex] = {state: nextState, url: nextUrl};
-                },
-                go: function (delta) {
-                    const numericDelta = delta === undefined ? 0 : Number(delta);
-                    if (!Number.isFinite(numericDelta)) {
-                        return;
-                    }
-
-                    const nextIndex = historyIndex + Math.trunc(numericDelta);
-                    if (nextIndex < 0 || nextIndex >= historyEntries.length || nextIndex === historyIndex) {
-                        return;
-                    }
-
-                    historyIndex = nextIndex;
-                    const entry = historyEntries[historyIndex];
-                    globalThis.__phantom_set_location_for_history(entry.url);
-
-                    const event = new globalThis.window.Event('popstate');
-                    event.state = cloneHistoryState(entry.state);
-                    globalThis.window.dispatchEvent(event);
-                },
-                back: function () {
-                    this.go(-1);
-                },
-                forward: function () {
-                    this.go(1);
-                },
-            };
-
-            Object.defineProperty(historyObject, 'length', {
-                enumerable: true,
-                get: function () {
-                    return historyEntries.length;
-                },
-            });
-            Object.defineProperty(historyObject, 'state', {
-                enumerable: true,
-                get: function () {
-                    return cloneHistoryState(historyEntries[historyIndex].state);
-                },
-            });
-
-            globalThis.history = historyObject;
-            globalThis.window.history = historyObject;
-            """
-        )
+        self._context.eval("globalThis.__phantom_install_history();")
 
     def _initialize_form_control_defaults(self) -> None:
         """Synchronize parsed checked attributes with Linkedom control properties."""
-        self._context.eval(
-            """
-            for (const control of globalThis.document.querySelectorAll('input')) {
-                const type = String(control.getAttribute('type') || '').toLowerCase();
-                if ((type === 'checkbox' || type === 'radio') && control.hasAttribute('checked')) {
-                    control.checked = true;
-                }
-            }
-            """
-        )
+        self._context.eval("globalThis.__phantom_init_form_controls();")
 
     def _install_document_lifecycle(self) -> None:
         """Install page-load events and the matching document.readyState values."""
-        self._context.eval(
-            """
-            let phantomDocumentReadyState = 'loading';
-            Object.defineProperty(globalThis.document, 'readyState', {
-                configurable: true,
-                enumerable: true,
-                get: function () {
-                    return phantomDocumentReadyState;
-                },
-            });
-
-            globalThis.__phantom_fire_dom_content_loaded = function () {
-                phantomDocumentReadyState = 'interactive';
-                globalThis.document.dispatchEvent(
-                    new globalThis.window.Event('DOMContentLoaded')
-                );
-            };
-            globalThis.__phantom_fire_window_load = function () {
-                phantomDocumentReadyState = 'complete';
-                globalThis.window.dispatchEvent(new globalThis.window.Event('load'));
-            };
-            """
-        )
+        self._context.eval("globalThis.__phantom_install_lifecycle();")
 
     def _finish_document_loading(self) -> None:
         """Dispatch the supported document lifecycle events after page scripts."""
@@ -718,55 +248,8 @@ class Page:
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
         self._context.eval(
-            """
-            const phantomCookieStore = {value: ""};
-            globalThis.__phantom_pending_cookie_writes = [];
-
-            globalThis.__phantom_take_cookie_writes = function () {
-                const pending = globalThis.__phantom_pending_cookie_writes;
-                globalThis.__phantom_pending_cookie_writes = [];
-                return JSON.stringify(pending);
-            };
-
-            globalThis.__phantom_replace_document_cookie = function (value) {
-                phantomCookieStore.value = value;
-            };
-
-            Object.defineProperty(globalThis.document, 'cookie', {
-                configurable: true,
-                get: function () {
-                    return phantomCookieStore.value;
-                },
-                set: function (cookie) {
-                    if (typeof cookie !== 'string') {
-                        return;
-                    }
-
-                    const pair = cookie.split(';', 1)[0];
-                    const separator = pair.indexOf('=');
-                    if (separator <= 0) {
-                        return;
-                    }
-
-                    const name = pair.slice(0, separator).trim();
-                    const value = pair.slice(separator + 1);
-                    const values = Object.create(null);
-                    if (phantomCookieStore.value) {
-                        for (const item of phantomCookieStore.value.split('; ')) {
-                            const itemSeparator = item.indexOf('=');
-                            values[item.slice(0, itemSeparator)] = item.slice(itemSeparator + 1);
-                        }
-                    }
-                    values[name] = value;
-                    phantomCookieStore.value = Object.keys(values)
-                        .map(key => key + '=' + values[key])
-                        .join('; ');
-                    globalThis.__phantom_pending_cookie_writes.push(cookie);
-                }
-            });
-            """
+            f"globalThis.__phantom_install_cookie_bridge({json.dumps(cookie_string)});"
         )
-        self._context.eval(f"globalThis.__phantom_replace_document_cookie({json.dumps(cookie_string)});")
 
     def _install_local_storage_bridge(self) -> None:
         """Install the page localStorage facade from the session's origin state."""
@@ -913,15 +396,15 @@ class Page:
                 raise InterceptorError("sessionStorage bridge received invalid operation data")
 
     def _take_pending_navigations(self) -> Optional[str]:
+        if self.url is None or self._context_instance is None:
+            return None
+
         pending_navigations = json.loads(self._context.eval("__phantom_take_navigations()"))
         if not pending_navigations:
             return None
 
         requested_url = pending_navigations[-1]
         if not isinstance(requested_url, str) or not requested_url:
-            return None
-
-        if self.url is None:
             return None
 
         final_url = urljoin(self.url, requested_url)
@@ -983,6 +466,9 @@ class Page:
             )
 
     def _execute_pending_scripts(self) -> None:
+        if self._dom_builder_instance is None or not self._dom_builder_instance.has_document():
+            return
+
         while True:
             new_scripts = [
                 script
@@ -1103,6 +589,9 @@ class Page:
             browser does not halt page load on a single script error).
             External <script src="..."> tags are fetched and executed.
         """
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+
         previous_url = self.url
 
         request_options = build_request_options(method="GET", url=url)
@@ -1198,6 +687,8 @@ class Page:
         """Run timers and pending browser tasks for at most ``timeout`` seconds."""
         if timeout < 0:
             raise ValueError("timeout must be non-negative")
+        if self._context_instance is None:
+            return
         self._drain_runtime(timeout)
         self._execute_pending_scripts()
         self._follow_queued_navigation()

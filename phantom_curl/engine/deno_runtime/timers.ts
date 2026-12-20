@@ -1,0 +1,112 @@
+/**
+ * Timer Bridge for PhantomCurl Deno Runtime
+ *
+ * Replaces Deno's real-clock timers with deterministic, Python-driven queues
+ * so `Page.run_event_loop()` controls when due timers execute.
+ */
+
+interface TimerEntry {
+  callback: (...args: unknown[]) => void;
+  args: unknown[];
+  delay: number;
+  due: number;
+  repeat: boolean;
+}
+
+let timers: Record<number, TimerEntry> = Object.create(null);
+let nextTimerId = 0;
+
+function scheduleTimer(
+  callback: unknown,
+  delay: unknown,
+  args: unknown[],
+  repeat: boolean,
+): number {
+  if (typeof callback !== "function") {
+    throw new TypeError("PhantomCurl timers require a function callback");
+  }
+
+  const numericDelay = Number(delay);
+  const normalizedDelay = Number.isFinite(numericDelay) ? Math.max(0, numericDelay) : 0;
+  const id = ++nextTimerId;
+
+  timers[id] = {
+    callback: callback as (...cbArgs: unknown[]) => void,
+    args,
+    delay: repeat ? Math.max(1, normalizedDelay) : normalizedDelay,
+    due: Date.now() + normalizedDelay,
+    repeat,
+  };
+  return id;
+}
+
+export function installTimerBridge(): void {
+  timers = Object.create(null);
+  nextTimerId = 0;
+
+  const g = globalThis as Record<string, unknown>;
+
+  g.setTimeout = function (callback: unknown, delay?: unknown, ...args: unknown[]): number {
+    return scheduleTimer(callback, delay, args, false);
+  };
+
+  g.setInterval = function (callback: unknown, delay?: unknown, ...args: unknown[]): number {
+    return scheduleTimer(callback, delay, args, true);
+  };
+
+  g.clearTimeout = function (id: unknown): void {
+    delete timers[Number(id)];
+  };
+
+  g.clearInterval = g.clearTimeout;
+
+  g.queueMicrotask = function (callback: unknown): void {
+    if (typeof callback !== "function") {
+      throw new TypeError("queueMicrotask requires a function callback");
+    }
+    Promise.resolve().then(callback as () => void);
+  };
+}
+
+export function takeDueTimers(): string {
+  const now = Date.now();
+  const due = Object.keys(timers)
+    .map(Number)
+    .filter((id) => timers[id].due <= now);
+  return JSON.stringify(due);
+}
+
+export function runTimer(id: number): void {
+  const timer = timers[id];
+  if (!timer) {
+    return;
+  }
+
+  if (timer.repeat) {
+    timer.due = Date.now() + timer.delay;
+  } else {
+    delete timers[id];
+  }
+
+  timer.callback.apply(undefined, timer.args);
+}
+
+export function nextTimerDelay(): number | null {
+  const entries = Object.values(timers);
+  if (entries.length === 0) {
+    return null;
+  }
+  const earliestDue = Math.min(...entries.map((entry) => entry.due));
+  return Math.max(0, earliestDue - Date.now());
+}
+
+/**
+ * Expose timer bridge hooks on `globalThis` so Python's `TimerBridge` can drive them.
+ */
+export function registerTimerBridge(): void {
+  const g = globalThis as Record<string, unknown>;
+  g.__phantom_install_timers = installTimerBridge;
+  g.__phantom_take_due_timers = takeDueTimers;
+  g.__phantom_run_timer = runTimer;
+  g.__phantom_next_timer_delay = nextTimerDelay;
+}

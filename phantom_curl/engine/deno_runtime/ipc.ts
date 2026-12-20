@@ -1,7 +1,25 @@
 /**
  * IPC Protocol Handler
- * Handles communication between Python and Deno runtime.
+ *
+ * Registers all PhantomCurl runtime bridges on startup and routes incoming
+ * Python JSON requests (`eval`, `initDOM`) to the appropriate handler.
  */
+
+import { initDOM, installBrowserEnvironment, registerDomBridge } from "./dom.ts";
+import { registerElementsBridge } from "./elements.ts";
+import { registerNavigationBridge } from "./navigation.ts";
+import { registerNetworkBridge } from "./network.ts";
+import { registerStorageBridge } from "./storage.ts";
+import { registerTimerBridge } from "./timers.ts";
+
+// Register all bridges and baseline browser globals once on runtime startup.
+installBrowserEnvironment();
+registerDomBridge();
+registerElementsBridge();
+registerStorageBridge();
+registerTimerBridge();
+registerNetworkBridge();
+registerNavigationBridge();
 
 interface EvalRequest {
   type: "eval";
@@ -13,6 +31,7 @@ interface InitDOMRequest {
   type: "initDOM";
   html: string;
   url: string;
+  referrer?: string | null;
   id: number;
 }
 
@@ -32,18 +51,20 @@ interface ErrorResponse {
 type Request = EvalRequest | InitDOMRequest;
 type Response = ResultResponse | ErrorResponse;
 
-export async function handleRequest(request: Request): Promise<Response> {
+export function handleRequest(request: Request): Promise<Response> | Response {
   switch (request.type) {
     case "eval":
       return handleEval(request);
     case "initDOM":
-      return await handleInitDOM(request);
-    default:
+      return handleInitDOM(request);
+    default: {
+      const unknownRequest = request as { type?: unknown; id?: number };
       return {
         type: "error",
-        message: `Unknown request type: ${(request as any).type}`,
-        id: (request as any).id ?? 0,
+        message: `Unknown request type: ${String(unknownRequest.type)}`,
+        id: unknownRequest.id ?? 0,
       };
+    }
   }
 }
 
@@ -65,19 +86,9 @@ function handleEval(request: EvalRequest): ResultResponse | ErrorResponse {
   }
 }
 
-async function handleInitDOM(request: InitDOMRequest): Promise<ResultResponse | ErrorResponse> {
+function handleInitDOM(request: InitDOMRequest): ResultResponse | ErrorResponse {
   try {
-    const { parseHTML } = await import("npm:linkedom@0.18.5");
-
-    const { document, window, navigator } = parseHTML(request.html, {
-      url: request.url,
-    });
-
-    (globalThis as any).document = document;
-    (globalThis as any).window = window;
-    (globalThis as any).navigator = navigator;
-    (globalThis as any).location = window.location;
-
+    initDOM(request.html, request.url, request.referrer);
     return {
       type: "result",
       value: null,
@@ -93,7 +104,7 @@ async function handleInitDOM(request: InitDOMRequest): Promise<ResultResponse | 
   }
 }
 
-function serializeValue(value: unknown): unknown {
+function serializeValue(value: unknown, seen: WeakSet<object> = new WeakSet()): unknown {
   if (value === null || value === undefined) {
     return null;
   }
@@ -107,16 +118,31 @@ function serializeValue(value: unknown): unknown {
   }
 
   if (Array.isArray(value)) {
-    return value.map(serializeValue);
-  }
-
-  if (typeof value === "object" && value.constructor === Object) {
-    const result: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value)) {
-      result[key] = serializeValue(val);
+    if (seen.has(value)) {
+      return "[Circular]";
     }
-    return result;
+    seen.add(value);
+    return value.map((item) => serializeValue(item, seen));
   }
 
-  return String(value);
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      if (seen.has(value)) {
+        return "[Circular]";
+      }
+      seen.add(value);
+      const result: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(value)) {
+        result[key] = serializeValue(val, seen);
+      }
+      return result;
+    }
+  }
+
+  try {
+    return String(value);
+  } catch {
+    return "[Object]";
+  }
 }
