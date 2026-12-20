@@ -589,7 +589,7 @@ def test_page_reports_a_tdz_read_from_a_live_cyclic_binding(phantom_client, http
     error = str(page.script_errors[0])
     assert "live-tdz-a.js" in error
     assert "live-tdz-b.js" in error
-    assert "a is not initialized" in error
+    assert ("Cannot access 'a' before initialization" in error or "a is not initialized" in error)
 
 
 def test_page_reports_an_excerpt_for_unsupported_esm_syntax(phantom_client, http_server: str) -> None:
@@ -610,7 +610,7 @@ def test_page_reports_the_module_execution_error_load_chain(phantom_client, http
     assert "execution-error-leaf.js" in error
     assert "execution-error-entry.js" in error
     assert "load chain" in error
-    assert "value is not initialized" in error
+    assert ("Cannot access 'value' before initialization" in error or "value is not initialized" in error)
 
 
 def test_page_follows_a_navigation_queued_by_location_href(phantom_client, http_server: str) -> None:
@@ -887,9 +887,10 @@ def test_page_loads_an_allowed_cross_origin_module_and_its_dependencies(
             "document.head.appendChild(crossOriginModule);"
         )
         page.run_event_loop()
+        assert page.body is not None
+        ran_attr = page.body.get_attribute("cross-origin-module-ran")
 
-    assert page.body is not None
-    assert page.body.get_attribute("cross-origin-module-ran") == "yes"
+    assert ran_attr == "yes"
     assert page.script_errors == []
 
 def test_page_set_attribute_with_set_timeout(phantom_client, http_server: str) -> None:
@@ -1322,3 +1323,30 @@ def test_page_xml_http_request_load_handler_can_start_fetch(phantom_client, http
 
     assert page.body is not None
     assert page.body.get_attribute("xhr-follow-up-fetch") == "from-api"
+
+
+def test_page_runtime_is_lazy_and_closed_with_client(http_server: str) -> None:
+    with PhantomClient() as client:
+        page = client.new_page()
+        assert page._context_instance is None
+
+        page.goto(f"{http_server}/page/")
+        first_context = page._context_instance
+        assert first_context is not None
+        assert first_context._process is not None
+
+        page.goto(f"{http_server}/cookies")
+        assert first_context._process is None
+        second_context = page._context_instance
+        assert second_context is not None
+        assert second_context._process is not None
+
+    assert page._context_instance is None
+    assert second_context._process is None
+    try:
+        page.eval("1 + 1")
+    except JSRuntimeError as error:
+        assert "closed" in str(error).lower()
+    else:
+        raise AssertionError("Expected closed page to reject eval()")
+
