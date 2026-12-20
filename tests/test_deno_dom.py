@@ -86,3 +86,37 @@ def test_dom_with_url():
         assert "example.com" in result
     finally:
         ctx.close()
+
+
+def test_dom_document_write_and_writeln():
+    """Test that document.write/writeln insert HTML relative to current script or body."""
+    with DenoContext() as ctx:
+        html = '<html><body><script id="s1"></script></body></html>'
+        ctx.init_dom(html, "https://example.com")
+
+        ctx.eval(
+            """
+            globalThis.__phantom_current_script = document.querySelector('#s1');
+            document.write('<p id="written">Inline write</p>');
+            globalThis.__phantom_current_script = null;
+            document.writeln('<span id="after">After load</span>');
+            """
+        )
+
+        assert ctx.eval("document.querySelector('#written').textContent") == "Inline write"
+        assert ctx.eval("document.querySelector('#after').textContent") == "After load"
+
+
+def test_dom_exposes_browser_navigator_and_screen():
+    """Test that Deno does not leak a Deno user-agent and exposes screen metrics."""
+    with DenoContext() as ctx:
+        ctx.init_dom("<html><body></body></html>", "https://example.com")
+
+        ua = ctx.eval("navigator.userAgent")
+        assert isinstance(ua, str)
+        assert "Deno" not in ua
+        assert "Chrome" in ua
+        assert ctx.eval("navigator.webdriver") is False
+        assert ctx.eval("window.screen.width") == 1920
+        assert ctx.eval("window.innerWidth") == 1920
+

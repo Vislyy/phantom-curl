@@ -3,7 +3,7 @@ Tests for DenoContext — Deno-based JSContext alternative.
 """
 import pytest
 from phantom_curl.engine.deno_context import DenoContext
-from phantom_curl.exceptions import JSRuntimeError, EngineInitError
+from phantom_curl.exceptions import JSRuntimeError
 
 
 def test_deno_context_creation():
@@ -131,16 +131,6 @@ def test_context_isolation():
         ctx2.close()
 
 
-def test_add_callable_not_implemented():
-    """Test that add_callable raises NotImplementedError."""
-    ctx = DenoContext()
-    try:
-        with pytest.raises(NotImplementedError):
-            ctx.add_callable("test", lambda: None)
-    finally:
-        ctx.close()
-
-
 def test_execute_pending_jobs():
     """Test that execute_pending_jobs returns 0 (stub)."""
     ctx = DenoContext()
@@ -149,3 +139,58 @@ def test_execute_pending_jobs():
         assert result == 0
     finally:
         ctx.close()
+
+
+def test_eval_enforces_time_limit():
+    """Test that an infinite loop is aborted when time_limit is exceeded."""
+    ctx = DenoContext(time_limit=0.5)
+    try:
+        with pytest.raises(JSRuntimeError, match="timed out"):
+            ctx.eval("while (true) {}")
+        assert ctx._process is None
+    finally:
+        ctx.close()
+
+
+def test_eval_survives_unhandled_promise_rejection():
+    """Test that unhandled Promise rejections do not crash the Deno process."""
+    with DenoContext() as ctx:
+        assert ctx.eval("Promise.reject(new Error('boom')); 'ok'") == "ok"
+        assert ctx.eval("1 + 1") == 2
+
+
+def test_eval_does_not_deadlock_on_large_console_output():
+    """Test that heavy console output to stderr never fills the pipe and deadlocks."""
+    with DenoContext() as ctx:
+        result = ctx.eval(
+            """
+            const chunk = 'x'.repeat(4096);
+            for (let i = 0; i < 40; i++) {
+                console.log(chunk);
+            }
+            'completed';
+            """
+        )
+        assert result == "completed"
+
+
+def test_deno_global_is_hidden_from_page_scripts():
+    """Test that the Deno namespace is not exposed to untrusted JavaScript."""
+    with DenoContext() as ctx:
+        assert ctx.eval("typeof Deno") == "undefined"
+        assert ctx.eval("'Deno' in globalThis") is False
+
+
+def test_eval_handles_circular_plain_objects():
+    """Test that circular objects serialize cleanly without overflowing the stack."""
+    with DenoContext() as ctx:
+        result = ctx.eval("(() => { const obj = { name: 'loop' }; obj.self = obj; return obj; })()")
+        assert result == {"name": "loop", "self": "[Circular]"}
+
+
+def test_deno_context_manager_closes_subprocess():
+    """Test that exiting a `with DenoContext()` block closes the subprocess."""
+    with DenoContext() as ctx:
+        assert ctx.eval("40 + 2") == 42
+        assert ctx._process is not None
+    assert ctx._process is None
