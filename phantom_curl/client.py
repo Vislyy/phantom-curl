@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Union, Optional, Mapping, Any
+import weakref
 
 from phantom_curl.models import (
     ProxyConfig,
@@ -65,11 +66,15 @@ class PhantomClient:
             stealth_config=self.stealth_config,
             retry_config=self.retry_config,
         )
+        self._pages: weakref.WeakSet[Page] = weakref.WeakSet()
 
     def close(self) -> None:
         """
-        Closes the underlying network session and releases resources.
+        Closes all active pages and the underlying network session.
         """
+        for page in list(self._pages):
+            page.close()
+        self._pages.clear()
         self._session.close()
 
     def __enter__(self) -> PhantomClient:
@@ -463,8 +468,13 @@ class PhantomClient:
             Page instance is not returned to the caller in that case.
         """
         page = Page(session=self._session, origin_policy=self.origin_policy)
+        self._pages.add(page)
         if url:
-            page.goto(url)
+            try:
+                page.goto(url)
+            except Exception:
+                page.close()
+                raise
 
         return page
 

@@ -11,17 +11,11 @@ from __future__ import annotations
 
 import ipaddress
 import json
-from pathlib import Path
 from typing import Optional
 from urllib.parse import SplitResult, urlsplit
 
-from phantom_curl.engine.context import JSContext
+from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.exceptions import JSRuntimeError, DOMBuildError, EngineInitError
-
-_JS_BUNDLE_DIR = Path(__file__).parent / "js_bundle"
-_POLYFILLS_PATH = _JS_BUNDLE_DIR / "polyfills.js"
-_LINKEDOM_PATH = _JS_BUNDLE_DIR / "linkedom.js"
-
 
 class DOMBuilder:
     """
@@ -30,33 +24,19 @@ class DOMBuilder:
     manipulated via JavaScript.
     """
 
-    def __init__(self, context: JSContext, navigator_languages: tuple[str, ...] = ("en-US", "en")) -> None:
+    def __init__(self, context: DenoContext, navigator_languages: tuple[str, ...] = ("en-US", "en")) -> None:
         """
-        Creates a new DOMBuilder, immediately loading the required
-        polyfills and the Linkedom bundle into a JSContext
+        Creates a new DOMBuilder on top of a DenoContext.
 
         Raises:
-            EngineInitError: If the polyfills or Linkedom bundle fail
-                to load into the JS context.
+            EngineInitError: If configuring navigator preferences fails.
         """
         self._context = context
-
-        with open(_LINKEDOM_PATH, encoding="utf-8") as file:
-            linkedom = file.read()
-
-        with open(_POLYFILLS_PATH, encoding="utf-8") as file:
-            polyfills = file.read()
-
         try:
-            self._context.eval(polyfills)
             self._configure_navigator(navigator_languages)
-            self._context.eval(linkedom)
         except JSRuntimeError as e:
             raise EngineInitError(
-                f"Failed to initialize the DOM engine: {e.message}. "
-                f"This usually means the Linkedom bundle or its required "
-                f"polyfills (polyfills.js) are missing, corrupted, or "
-                f"incompatible with the current QuickJS runtime."
+                f"Failed to initialize the DOM engine: {e.message}."
             ) from e
 
         self.origin = ""
@@ -67,10 +47,7 @@ class DOMBuilder:
             raise ValueError("navigator_languages must contain at least one language code")
 
         self._context.eval(
-            "globalThis.navigator.language = "
-            f"{json.dumps(languages[0])};"
-            "globalThis.navigator.languages = "
-            f"{json.dumps(languages)};"
+            f"globalThis.__phantom_configure_navigator_languages({json.dumps(list(languages))});"
         )
 
     def _format_host_for_location(self, parsed_url: SplitResult) -> str:
@@ -113,72 +90,20 @@ class DOMBuilder:
         Raises:
             DOMBuildError: If the HTML could not be parsed.
         """
-        parsed_url = urlsplit(url or "about:blank")
+        if not url:
+            url = "about:blank"
 
-        safe_html_literal = json.dumps(html)
-        safe_url_literal = json.dumps(parsed_url.geturl())
-
+        parsed_url = urlsplit(url)
         host = self._format_host_for_location(parsed_url)
-        hostname = parsed_url.hostname or ""
-        port = str(parsed_url.port) if parsed_url.port is not None else ""
-        pathname = parsed_url.path if parsed_url.scheme == "about" else parsed_url.path or "/"
-        origin = (
+
+        self.origin = (
             f"{parsed_url.scheme}://{host}"
-            if parsed_url.scheme in {"http", "https"} and host
+            if parsed_url.scheme in {"http", "https"}
             else "null"
         )
 
-        self.origin = origin
-
-        code = f"""
-        const parsed = parseHTML({safe_html_literal});
-        globalThis.window = parsed.window;
-        globalThis.document = parsed.document;
-        globalThis.self = globalThis.window;
-        globalThis.__phantom_document = parsed.document;
-
-        globalThis.window.URL = globalThis.URL;
-        globalThis.window.URLSearchParams = globalThis.URLSearchParams;
-        globalThis.window.Headers = globalThis.Headers;
-        globalThis.window.FormData = globalThis.FormData;
-        globalThis.window.AbortSignal = globalThis.AbortSignal;
-        globalThis.window.AbortController = globalThis.AbortController;
-
-        globalThis.document.referrer = {json.dumps(referrer or "")};
-
-        const loc = {{
-            origin: {json.dumps(origin)},
-            href: {safe_url_literal},
-            protocol: {json.dumps(parsed_url.scheme + ":")},
-            host: {json.dumps(host)},
-            hostname: {json.dumps(hostname)},
-            port: {json.dumps(port)},
-            pathname: {json.dumps(pathname)},
-            search: {json.dumps("?" + parsed_url.query if parsed_url.query else "")},
-            hash: {json.dumps("#" + parsed_url.fragment if parsed_url.fragment else "")}
-        }};
-        loc.toString = function() {{
-            return this.href;
-        }};
-
-        globalThis.window.location = loc;
-        globalThis.location = loc;
-
-        // Install document.write/writeln polyfill now that globalThis.document
-        // is bound (polyfills.js is loaded before parseHTML runs, so the
-        // document did not exist yet at polyfill load time).
-        if (typeof globalThis.__phantom_ensure_write === 'function') {{
-            globalThis.__phantom_ensure_write();
-        }}
-
-        if (typeof globalThis.__phantom_ensure_performance === 'function') {{
-            globalThis.__phantom_ensure_performance();
-        }}
-
-        """
-
         try:
-            self._context.eval(code)
+            self._context.init_dom(html, url, referrer)
         except JSRuntimeError as e:
             raise DOMBuildError(message=f"Failed to parse HTML: {e.message}", html_snippet=html[:200]) from e
 
@@ -190,7 +115,7 @@ class DOMBuilder:
             True if parse_html() was successfully called and a document
             is available for querying.
         """
-        result = self._context.eval("typeof __phantom_document !== 'undefined'")
+        result = self._context.eval("typeof document !== 'undefined' && document !== null")
         return bool(result)
 
     def serialize(self) -> str:
@@ -208,7 +133,7 @@ class DOMBuilder:
             raise DOMBuildError(message="No document is currently loaded. Call parse_html() first.", html_snippet="")
 
         try:
-            result = self._context.eval("__phantom_document.documentElement.outerHTML")
+            result = self._context.eval("document.documentElement.outerHTML")
             return str(result)
         except JSRuntimeError as e:
             raise DOMBuildError(message=f"Serialization failed: {e.message}", html_snippet="") from e
@@ -235,43 +160,8 @@ class DOMBuilder:
         Raises:
             DOMBuildError: If the underlying JS evaluation fails.
         """
-        js = """
-        (function () {
-            if (!globalThis.__phantom_scripts_ws) globalThis.__phantom_scripts_ws = new WeakSet()
-            if (!globalThis.__phantom_scripts_wm) globalThis.__phantom_scripts_wm = new WeakMap()
-            if (!globalThis.__phantom_elements) globalThis.__phantom_elements = {};
-            if (!globalThis.__phantom_id_counter) globalThis.__phantom_id_counter = 0;
-
-            const out = [];
-            const nodes = Array.from(__phantom_document.querySelectorAll('script'));
-            for (const s of nodes) {
-                let entry = null;
-                const codeType = (s.getAttribute('type') || '').trim().toLowerCase();
-                if (s.hasAttribute('src') && s.getAttribute('src').trim()) {
-                    entry = { script_type: 'external', code_type: codeType, src: s.getAttribute('src').trim()};
-                } else if (s.textContent.trim()) {
-                    entry = { script_type: 'inline', code_type: codeType, content: s.textContent };
-                }
-                if (!entry) continue;
-
-                let id;
-
-                if (globalThis.__phantom_scripts_wm.has(s)) {
-                    id = globalThis.__phantom_scripts_wm.get(s);
-                } else {
-                    id = 'script_' + ++globalThis.__phantom_id_counter;
-                    globalThis.__phantom_scripts_wm.set(s, id);
-                }
-
-                globalThis.__phantom_elements[id] = s;
-                entry.node_id = id;
-                out.push(entry);
-            }
-            return JSON.stringify(out);
-        })()
-        """
         try:
-            return json.loads(self._context.eval(js))
+            return json.loads(self._context.eval("globalThis.__phantom_get_scripts()"))
         except JSRuntimeError as e:
             raise DOMBuildError(f"Failed to collect document scripts: {e.message}") from e
 
@@ -296,21 +186,10 @@ class DOMBuilder:
         Executes document.querySelector(selector) inside JS, registers the node
         in `globalThis.__phantom_elements`, and returns its handle ID (or None).
         """
-        js = f"""
-        (function() {{
-            if (!globalThis.__phantom_elements) globalThis.__phantom_elements = {{}};
-            if (!globalThis.__phantom_id_counter) globalThis.__phantom_id_counter = 0;
-
-            const elem = __phantom_document.querySelector({json.dumps(selector)});
-            if (!elem) return null;
-
-            const id = 'elem_' + (++globalThis.__phantom_id_counter);
-            globalThis.__phantom_elements[id] = elem;
-            return id;
-        }})()
-        """
         try:
-            result = self._context.eval(js)
+            result = self._context.eval(
+                f"globalThis.__phantom_query_selector({json.dumps(selector)})"
+            )
             return str(result) if result is not None else None
         except JSRuntimeError as e:
             raise DOMBuildError(f"query_selector failed for {selector!r}: {e.message}") from e
@@ -320,20 +199,11 @@ class DOMBuilder:
         Executes document.querySelectorAll(selector) inside JS, registers each node
         in `globalThis.__phantom_elements`, and returns a list of handle IDs.
         """
-        js = f"""
-        (function() {{
-            if (!globalThis.__phantom_elements) globalThis.__phantom_elements = {{}};
-            if (!globalThis.__phantom_id_counter) globalThis.__phantom_id_counter = 0;
-
-            const elems = Array.from(__phantom_document.querySelectorAll({json.dumps(selector)}));
-            return JSON.stringify(elems.map(elem => {{
-                const id = 'elem_' + (++globalThis.__phantom_id_counter);
-                globalThis.__phantom_elements[id] = elem;
-                return id;
-            }}));
-        }})()
-        """
         try:
-            return json.loads(self._context.eval(js))
+            return json.loads(
+                self._context.eval(
+                    f"globalThis.__phantom_query_selector_all({json.dumps(selector)})"
+                )
+            )
         except JSRuntimeError as e:
             raise DOMBuildError(f"query_selector_all failed for {selector!r}: {e.message}") from e
