@@ -3,8 +3,10 @@
  *
  * Implements DOM element inspection (`text`, `innerHTML`, `outerHTML`, `attrs`,
  * `getAttribute`) and user interactions (`click`, `type`, `dispatchEvent`)
- * operating on element handles registered in `globalThis.__phantom_elements`.
+ * operating on private element handles managed by `dom.ts`.
  */
+
+import { getElementByHandle } from "./dom.ts";
 
 interface LegacyEvent {
   initEvent(type: string, bubbles?: boolean, cancelable?: boolean): void;
@@ -41,10 +43,7 @@ interface DomElementLike {
 }
 
 function getElement(handleId: string): DomElementLike | null {
-  const elements = (globalThis as Record<string, unknown>).__phantom_elements as
-    | Record<string, DomElementLike>
-    | undefined;
-  return elements ? (elements[handleId] ?? null) : null;
+  return getElementByHandle(handleId) as DomElementLike | null;
 }
 
 function getWindowFor(elem: DomElementLike): DomWindowLike {
@@ -87,15 +86,14 @@ export function getElementOuterHtml(handleId: string): string {
   return elem?.outerHTML ?? "";
 }
 
-export function getElementAttrs(handleId: string): string {
+export function getElementAttrs(handleId: string): Record<string, string | null> {
   const elem = getElement(handleId);
   if (!elem) {
-    return "{}";
+    return {};
   }
-  const attributes = Object.fromEntries(
+  return Object.fromEntries(
     elem.getAttributeNames().map((name) => [name, elem.getAttribute(name)]),
   );
-  return JSON.stringify(attributes);
 }
 
 export function getElementAttribute(handleId: string, name: string): string | null {
@@ -312,19 +310,4 @@ export function typeElement(handleId: string, text: string): void {
   dispatchEventByName("input");
   dispatchEventByName("change");
   dispatchEventByName("blur");
-}
-
-/**
- * Register element inspection and interaction hooks on `globalThis`.
- */
-export function registerElementsBridge(): void {
-  const g = globalThis as Record<string, unknown>;
-  g.__phantom_element_text = getElementText;
-  g.__phantom_element_inner_html = getElementInnerHtml;
-  g.__phantom_element_outer_html = getElementOuterHtml;
-  g.__phantom_element_attrs = getElementAttrs;
-  g.__phantom_element_get_attribute = getElementAttribute;
-  g.__phantom_element_click = clickElement;
-  g.__phantom_element_type = typeElement;
-  g.__phantom_element_dispatch_event = dispatchElementEvent;
 }

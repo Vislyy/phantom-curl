@@ -6,7 +6,7 @@
  * `curl_cffi` and delivers the result back into JavaScript.
  */
 
-interface QueuedRequest {
+export interface QueuedRequest {
   id: number;
   url: string;
   method: string;
@@ -14,7 +14,7 @@ interface QueuedRequest {
   body: unknown;
 }
 
-interface CompletedNetworkResult {
+export interface CompletedNetworkResult {
   error?: string;
   ok?: boolean;
   status?: number;
@@ -182,13 +182,13 @@ export function installFetchBridge(): void {
   };
 }
 
-export function takeFetches(): string {
+export function takeFetches(): QueuedRequest[] {
   const pending = pendingFetches;
   pendingFetches = [];
-  return JSON.stringify(pending);
+  return pending;
 }
 
-export function completeFetch(id: number, resultJson: string): void {
+export function completeFetch(id: number, result: CompletedNetworkResult): void {
   const resolver = fetchResolvers[id];
   delete fetchResolvers[id];
   if (!resolver) {
@@ -196,7 +196,6 @@ export function completeFetch(id: number, resultJson: string): void {
   }
   cleanupFetchAbort(resolver);
 
-  const result = JSON.parse(resultJson) as CompletedNetworkResult;
   if (result.error) {
     resolver.reject(new TypeError(result.error));
     return;
@@ -380,13 +379,13 @@ export function installXhrBridge(): void {
   }
 }
 
-export function takeXhrs(): string {
+export function takeXhrs(): QueuedRequest[] {
   const pending = pendingXhrs;
   pendingXhrs = [];
-  return JSON.stringify(pending);
+  return pending;
 }
 
-export function completeXhr(id: number, resultJson: string): void {
+export function completeXhr(id: number, result: CompletedNetworkResult): void {
   const xhr = xhrInstances[id];
   delete xhrInstances[id];
   if (!xhr) {
@@ -395,7 +394,6 @@ export function completeXhr(id: number, resultJson: string): void {
 
   xhr._requestId = null;
   xhr._sent = false;
-  const result = JSON.parse(resultJson) as CompletedNetworkResult;
   if (result.error) {
     xhr.status = 0;
     xhr.statusText = "";
@@ -416,17 +414,4 @@ export function completeXhr(id: number, resultJson: string): void {
   xhr._setReadyState(PhantomXMLHttpRequest.LOADING);
   xhr._setReadyState(PhantomXMLHttpRequest.DONE);
   xhr._dispatch("load");
-}
-
-/**
- * Register fetch and XHR bridge hooks on `globalThis` for Python orchestration.
- */
-export function registerNetworkBridge(): void {
-  const g = globalThis as Record<string, unknown>;
-  g.__phantom_install_fetch = installFetchBridge;
-  g.__phantom_take_fetches = takeFetches;
-  g.__phantom_complete_fetch = completeFetch;
-  g.__phantom_install_xhr = installXhrBridge;
-  g.__phantom_take_xhrs = takeXhrs;
-  g.__phantom_complete_xhr = completeXhr;
 }

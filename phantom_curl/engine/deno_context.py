@@ -247,6 +247,30 @@ class DenoContext:
             operation="eval",
         )
 
+    def call(self, method: str, *args: Any) -> Any:
+        """
+        Calls a JS function by name with the given arguments.
+
+        Args:
+            method: The name of the JS function to call.
+            args: A list of arguments to pass to the function.
+
+        Returns:
+            The result of the function call, converted to a Python value.
+
+        Raises:
+            JSRuntimeError: If the JS code raises an exception, contains a
+                syntax error, or exceeds `time_limit`.
+        """
+        if not method or not method.strip():
+            raise ValueError("method name must be a non-empty string")
+        return self._send_request(
+            {"type": "call", "method": method, "args": args},
+            timeout=self._time_limit,
+            source=f"{method}({args})",
+            operation=f"call:{method}",
+        )
+
     def init_dom(self, html: str, url: str, referrer: Optional[str] = None) -> None:
         """Initialize DOM from HTML using Linkedom via the Deno subprocess."""
         # Allow a slightly larger minimum timeout on initial DOM setup in case

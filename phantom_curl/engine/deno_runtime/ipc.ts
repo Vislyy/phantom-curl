@@ -1,25 +1,160 @@
 /**
  * IPC Protocol Handler
  *
- * Registers all PhantomCurl runtime bridges on startup and routes incoming
- * Python JSON requests (`eval`, `initDOM`) to the appropriate handler.
+ * Routes incoming Python JSON requests (`eval`, `initDOM`, `call`) to the
+ * corresponding runtime handler. All internal bridge functions live strictly
+ * inside the private `rpcHandlers` map — nothing `__phantom_*` is exposed on
+ * `globalThis`.
  */
 
-import { initDOM, installBrowserEnvironment, registerDomBridge } from "./dom.ts";
-import { registerElementsBridge } from "./elements.ts";
-import { registerNavigationBridge } from "./navigation.ts";
-import { registerNetworkBridge } from "./network.ts";
-import { registerStorageBridge } from "./storage.ts";
-import { registerTimerBridge } from "./timers.ts";
+import {
+  configureNavigatorLanguages,
+  getDocumentScripts,
+  hasDocument,
+  initDOM,
+  installBrowserEnvironment,
+  querySelectorAllHandles,
+  querySelectorHandle,
+  serializeDocument,
+  setCurrentScript,
+} from "./dom.ts";
+import {
+  clickElement,
+  dispatchElementEvent,
+  getElementAttribute,
+  getElementAttrs,
+  getElementInnerHtml,
+  getElementOuterHtml,
+  getElementText,
+  typeElement,
+} from "./elements.ts";
+import {
+  fireDomContentLoaded,
+  fireWindowLoad,
+  initializeFormControlDefaults,
+  installCookieBridge,
+  installDocumentLifecycle,
+  installHistoryBridge,
+  installNavigationBridge,
+  replaceDocumentCookie,
+  takeCookieWrites,
+  takePendingNavigations,
+} from "./navigation.ts";
+import {
+  type CompletedNetworkResult,
+  completeFetch,
+  completeXhr,
+  installFetchBridge,
+  installXhrBridge,
+  takeFetches,
+  takeXhrs,
+} from "./network.ts";
+import {
+  installLocalStorage,
+  installSessionStorage,
+  takeLocalStorageOperations,
+  takeSessionStorageOperations,
+} from "./storage.ts";
+import {
+  installTimerBridge,
+  nextTimerDelay,
+  runTimer,
+  takeDueTimers,
+} from "./timers.ts";
 
-// Register all bridges and baseline browser globals once on runtime startup.
+// Baseline browser environment (`navigator`, `screen`, viewport).
 installBrowserEnvironment();
-registerDomBridge();
-registerElementsBridge();
-registerStorageBridge();
-registerTimerBridge();
-registerNetworkBridge();
-registerNavigationBridge();
+
+type RpcHandler = (...args: unknown[]) => unknown;
+
+interface PageInitOptions {
+  cookieString?: string;
+  localStorageEntries?: [string, string][];
+  sessionStorageEntries?: [string, string][];
+}
+
+function initPageBridges(options: PageInitOptions = {}): void {
+  installCookieBridge(options.cookieString ?? "");
+  installNavigationBridge();
+  installHistoryBridge();
+  initializeFormControlDefaults();
+  installDocumentLifecycle();
+  installLocalStorage(options.localStorageEntries ?? []);
+  installFetchBridge();
+  installXhrBridge();
+  installTimerBridge();
+  installSessionStorage(options.sessionStorageEntries ?? []);
+}
+
+const rpcHandlers: Record<string, RpcHandler> = {
+  // Batch page setup (optional single-roundtrip helper)
+  "page.init": (options) => initPageBridges((options ?? {}) as PageInitOptions),
+
+  // Timers
+  "timers.install": () => installTimerBridge(),
+  "timers.takeDue": () => takeDueTimers(),
+  "timers.run": (id) => runTimer(Number(id)),
+  "timers.nextDelay": () => nextTimerDelay(),
+
+  // DOM
+  "dom.configureNavigatorLanguages": (languages) =>
+    configureNavigatorLanguages(languages as string[]),
+  "dom.hasDocument": () => hasDocument(),
+  "dom.serialize": () => serializeDocument(),
+  "dom.getScripts": () => getDocumentScripts(),
+  "dom.querySelector": (selector) => querySelectorHandle(String(selector)),
+  "dom.querySelectorAll": (selector) => querySelectorAllHandles(String(selector)),
+  "dom.setCurrentScript": (nodeId, isClassic) =>
+    setCurrentScript(
+      nodeId === null || nodeId === undefined ? null : String(nodeId),
+      Boolean(isClassic),
+    ),
+
+  // Elements
+  "element.text": (handleId) => getElementText(String(handleId)),
+  "element.innerHtml": (handleId) => getElementInnerHtml(String(handleId)),
+  "element.outerHtml": (handleId) => getElementOuterHtml(String(handleId)),
+  "element.attrs": (handleId) => getElementAttrs(String(handleId)),
+  "element.getAttribute": (handleId, name) => getElementAttribute(String(handleId), String(name)),
+  "element.click": (handleId) => clickElement(String(handleId)),
+  "element.type": (handleId, text) => typeElement(String(handleId), String(text)),
+  "element.dispatchEvent": (handleId, eventType, bubbles = true, cancelable = true) =>
+    dispatchElementEvent(String(handleId), String(eventType), Boolean(bubbles), Boolean(cancelable)),
+
+  // Network
+  "network.installFetch": () => installFetchBridge(),
+  "network.takeFetches": () => takeFetches(),
+  "network.completeFetch": (id, result) =>
+    completeFetch(
+      Number(id),
+      (typeof result === "string" ? JSON.parse(result) : result) as CompletedNetworkResult,
+    ),
+  "network.installXhr": () => installXhrBridge(),
+  "network.takeXhrs": () => takeXhrs(),
+  "network.completeXhr": (id, result) =>
+    completeXhr(
+      Number(id),
+      (typeof result === "string" ? JSON.parse(result) : result) as CompletedNetworkResult,
+    ),
+
+  // Navigation, history, cookies, lifecycle, forms
+  "navigation.install": () => installNavigationBridge(),
+  "navigation.takePending": () => takePendingNavigations(),
+  "history.install": () => installHistoryBridge(),
+  "forms.initDefaults": () => initializeFormControlDefaults(),
+  "lifecycle.install": () => installDocumentLifecycle(),
+  "lifecycle.fireDomContentLoaded": () => fireDomContentLoaded(),
+  "lifecycle.fireWindowLoad": () => fireWindowLoad(),
+  "cookies.install": (cookieString) => installCookieBridge(String(cookieString)),
+  "cookies.takeWrites": () => takeCookieWrites(),
+  "cookies.replace": (cookieString) => replaceDocumentCookie(String(cookieString)),
+
+  // Storage
+  "storage.installLocal": (entries) => installLocalStorage(entries as [string, string][]),
+  "storage.takeLocalOps": () => takeLocalStorageOperations(),
+  "storage.installSession": (entries) => installSessionStorage(entries as [string, string][]),
+  "storage.takeSessionOps": () => takeSessionStorageOperations(),
+};
 
 interface EvalRequest {
   type: "eval";
@@ -32,6 +167,13 @@ interface InitDOMRequest {
   html: string;
   url: string;
   referrer?: string | null;
+  id: number;
+}
+
+interface CallRequest {
+  type: "call";
+  method: string;
+  args?: unknown[];
   id: number;
 }
 
@@ -48,7 +190,7 @@ interface ErrorResponse {
   id: number;
 }
 
-type Request = EvalRequest | InitDOMRequest;
+type Request = EvalRequest | InitDOMRequest | CallRequest;
 type Response = ResultResponse | ErrorResponse;
 
 export function handleRequest(request: Request): Promise<Response> | Response {
@@ -57,6 +199,8 @@ export function handleRequest(request: Request): Promise<Response> | Response {
       return handleEval(request);
     case "initDOM":
       return handleInitDOM(request);
+    case "call":
+      return handleCall(request);
     default: {
       const unknownRequest = request as { type?: unknown; id?: number };
       return {
@@ -92,6 +236,37 @@ function handleInitDOM(request: InitDOMRequest): ResultResponse | ErrorResponse 
     return {
       type: "result",
       value: null,
+      id: request.id,
+    };
+  } catch (error) {
+    return {
+      type: "error",
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+      id: request.id,
+    };
+  }
+}
+
+function handleCall(request: CallRequest): ResultResponse | ErrorResponse {
+  const handler = Object.prototype.hasOwnProperty.call(rpcHandlers, request.method)
+    ? rpcHandlers[request.method]
+    : undefined;
+
+  if (!handler) {
+    return {
+      type: "error",
+      message: `Unknown RPC method: ${request.method}`,
+      id: request.id,
+    };
+  }
+
+  try {
+    const args = Array.isArray(request.args) ? request.args : [];
+    const result = handler(...args);
+    return {
+      type: "result",
+      value: serializeValue(result),
       id: request.id,
     };
   } catch (error) {
