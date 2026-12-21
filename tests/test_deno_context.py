@@ -194,3 +194,22 @@ def test_deno_context_manager_closes_subprocess():
         assert ctx.eval("40 + 2") == 42
         assert ctx._process is not None
     assert ctx._process is None
+
+
+def test_global_this_does_not_leak_phantom_bridge_helpers():
+    """Test that internal RPC bridge helpers are not exposed on globalThis."""
+    with DenoContext() as ctx:
+        ctx.init_dom("<html><body><h1>Clean</h1></body></html>", "https://example.com")
+        ctx.call("page.init", {"cookieString": "", "localStorageEntries": [], "sessionStorageEntries": []})
+        leaked = ctx.eval("Object.getOwnPropertyNames(globalThis).filter(k => k.startsWith('__phantom'))")
+        assert leaked == []
+
+
+def test_call_validates_method_and_reports_unknown_rpc():
+    """Test that DenoContext.call rejects empty names and unknown RPC methods."""
+    with DenoContext() as ctx:
+        with pytest.raises(ValueError):
+            ctx.call("")
+        with pytest.raises(JSRuntimeError, match="Unknown RPC method"):
+            ctx.call("nonexistent.method")
+

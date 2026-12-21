@@ -94,14 +94,11 @@ def test_dom_document_write_and_writeln():
         html = '<html><body><script id="s1"></script></body></html>'
         ctx.init_dom(html, "https://example.com")
 
-        ctx.eval(
-            """
-            globalThis.__phantom_current_script = document.querySelector('#s1');
-            document.write('<p id="written">Inline write</p>');
-            globalThis.__phantom_current_script = null;
-            document.writeln('<span id="after">After load</span>');
-            """
-        )
+        script_handle = ctx.call("dom.querySelector", "#s1")
+        ctx.call("dom.setCurrentScript", script_handle, True)
+        ctx.eval("document.write('<p id=\"written\">Inline write</p>');")
+        ctx.call("dom.setCurrentScript", None, False)
+        ctx.eval("document.writeln('<span id=\"after\">After load</span>');")
 
         assert ctx.eval("document.querySelector('#written').textContent") == "Inline write"
         assert ctx.eval("document.querySelector('#after').textContent") == "After load"
