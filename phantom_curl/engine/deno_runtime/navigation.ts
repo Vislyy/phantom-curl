@@ -3,6 +3,7 @@
  *
  * Groups the page-level browser APIs that interact with `location`, `history`,
  * `document.cookie`, `document.readyState`, and form control defaults.
+ * All internal state stays private inside this module (not on `globalThis`).
  */
 
 interface MutableLocation {
@@ -42,6 +43,7 @@ interface HistoryEntry {
 
 // --- Navigation state ---
 let pendingNavigations: string[] = [];
+let setLocationForHistoryFn: ((value: unknown) => string) | null = null;
 
 // --- Cookie state ---
 let documentCookieValue = "";
@@ -60,7 +62,7 @@ export function installNavigationBridge(): void {
   const locationObject = g.location as MutableLocation;
   let currentHref = locationObject.href;
 
-  g.__phantom_set_location_for_history = function (value: unknown): string {
+  setLocationForHistoryFn = function (value: unknown): string {
     const nextLocation = new URL(String(value), currentHref);
     if (nextLocation.origin !== locationObject.origin) {
       throw new Error("PhantomCurl history only permits same-origin URLs");
@@ -99,10 +101,10 @@ export function installNavigationBridge(): void {
   };
 }
 
-export function takePendingNavigations(): string {
+export function takePendingNavigations(): string[] {
   const pending = pendingNavigations;
   pendingNavigations = [];
-  return JSON.stringify(pending);
+  return pending;
 }
 
 function cloneHistoryState(state: unknown): unknown {
@@ -121,7 +123,13 @@ export function installHistoryBridge(): void {
   const g = getGlobal();
   const locationObject = g.location as MutableLocation;
   const win = g.window as WindowLike;
-  const setLocationForHistory = g.__phantom_set_location_for_history as (value: unknown) => string;
+
+  const updateLocation = (value: unknown): string => {
+    if (!setLocationForHistoryFn) {
+      throw new Error("Navigation bridge must be installed before history");
+    }
+    return setLocationForHistoryFn(value);
+  };
 
   const historyEntries: HistoryEntry[] = [{
     state: null,
@@ -134,7 +142,7 @@ export function installHistoryBridge(): void {
       const nextState = cloneHistoryState(state);
       const nextUrl = arguments.length < 3 || url === undefined
         ? locationObject.href
-        : setLocationForHistory(url);
+        : updateLocation(url);
 
       historyEntries.splice(historyIndex + 1);
       historyEntries.push({ state: nextState, url: nextUrl });
@@ -145,7 +153,7 @@ export function installHistoryBridge(): void {
       const nextState = cloneHistoryState(state);
       const nextUrl = arguments.length < 3 || url === undefined
         ? locationObject.href
-        : setLocationForHistory(url);
+        : updateLocation(url);
 
       historyEntries[historyIndex] = { state: nextState, url: nextUrl };
     },
@@ -163,7 +171,7 @@ export function installHistoryBridge(): void {
 
       historyIndex = nextIndex;
       const entry = historyEntries[historyIndex];
-      setLocationForHistory(entry.url);
+      updateLocation(entry.url);
 
       const event = new win.Event("popstate") as Event & { state?: unknown };
       event.state = cloneHistoryState(entry.state);
@@ -281,29 +289,12 @@ export function installCookieBridge(initialCookieString: string): void {
   });
 }
 
-export function takeCookieWrites(): string {
+export function takeCookieWrites(): string[] {
   const pending = pendingCookieWrites;
   pendingCookieWrites = [];
-  return JSON.stringify(pending);
+  return pending;
 }
 
 export function replaceDocumentCookie(value: string): void {
   documentCookieValue = value;
-}
-
-/**
- * Register navigation, history, cookie, lifecycle, and form hooks on `globalThis`.
- */
-export function registerNavigationBridge(): void {
-  const g = getGlobal();
-  g.__phantom_install_navigation = installNavigationBridge;
-  g.__phantom_take_navigations = takePendingNavigations;
-  g.__phantom_install_history = installHistoryBridge;
-  g.__phantom_init_form_controls = initializeFormControlDefaults;
-  g.__phantom_install_lifecycle = installDocumentLifecycle;
-  g.__phantom_fire_dom_content_loaded = fireDomContentLoaded;
-  g.__phantom_fire_window_load = fireWindowLoad;
-  g.__phantom_install_cookie_bridge = installCookieBridge;
-  g.__phantom_take_cookie_writes = takeCookieWrites;
-  g.__phantom_replace_document_cookie = replaceDocumentCookie;
 }

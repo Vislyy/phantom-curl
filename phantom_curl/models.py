@@ -13,7 +13,7 @@ Classes in this module fall into two categories:
 2. Active proxy objects (Element) — wrappers around live JS engine
    objects, whose methods perform real operations through the Bridge
    Layer. Such classes live outside this module (see engine/), since
-   they require a reference to an active QuickJS context.
+   they require a reference to an active DenoContext context.
 """
 
 from __future__ import annotations

@@ -160,14 +160,14 @@ class EngineError(PhantomError):
     Base exception for JS engine errors
     (engine/context.py, engine/dom_builder.py).
 
-    Covers issues with QuickJS initialization, loading the Domino bundle,
+    Covers issues with Deno initialization, loading the Domino bundle,
     and executing JS code inside the sandbox.
     """
 
 class EngineInitError(EngineError):
     """
     Failed to initialize the JS engine: an error occurred while creating
-    the QuickJS context or loading the Domino bundle (domino.js) into
+    the Deno context or loading the Domino bundle (domino.js) into
     the sandbox.
     """
 
@@ -212,12 +212,12 @@ class StaleElementError(EngineError):
 
 class JSRuntimeError(EngineError):
     """
-    An error occurred while executing JavaScript code inside the QuickJS
+    An error occurred while executing JavaScript code inside the Deno
     context (syntax error, thrown JS exception, stack overflow, etc.).
 
     Attributes:
         js_stack: The JavaScript-side stack trace, if it could be
-            retrieved from QuickJS.
+            retrieved from Deno.
         source: The JS code fragment that caused the error.
     """
 
@@ -258,7 +258,7 @@ class EventLoopError(BridgeError):
     """
     An error occurred while simulating asynchronous timers
     (setTimeout/setInterval) or the microtask queue (Promise) inside
-    the QuickJS environment.
+    the Deno environment.
     """
 
 class StealthError(PhantomError):

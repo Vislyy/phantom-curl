@@ -8,7 +8,6 @@ inside the Linkedom / Deno execution context.
 
 from __future__ import annotations
 
-import json
 from functools import wraps
 from typing import Any, Callable, Optional, TYPE_CHECKING, TypeVar
 
@@ -84,7 +83,7 @@ class Element:
         """
         Returns the text content of this element (equivalent to JS `textContent`).
         """
-        res = self._context.eval(f"globalThis.__phantom_element_text({json.dumps(self._handle_id)})")
+        res = self._context.call("element.text", self._handle_id)
         return str(res) if res is not None else ""
 
     @property
@@ -93,7 +92,7 @@ class Element:
         """
         Returns the inner HTML of this element (equivalent to JS `innerHTML`).
         """
-        res = self._context.eval(f"globalThis.__phantom_element_inner_html({json.dumps(self._handle_id)})")
+        res = self._context.call("element.innerHtml", self._handle_id)
         return str(res) if res is not None else ""
 
     @property
@@ -102,15 +101,15 @@ class Element:
         """
         Returns the outer HTML serialization of this element (equivalent to JS `outerHTML`).
         """
-        res = self._context.eval(f"globalThis.__phantom_element_outer_html({json.dumps(self._handle_id)})")
+        res = self._context.call("element.outerHtml", self._handle_id)
         return str(res) if res is not None else ""
 
     @property
     @_ensure_valid
     def attrs(self) -> dict[str, str]:
         """Return a copy of the element's attributes keyed by attribute name."""
-        res = self._context.eval(f"globalThis.__phantom_element_attrs({json.dumps(self._handle_id)})")
-        return json.loads(res) if res is not None else {}
+        res = self._context.call("element.attrs", self._handle_id)
+        return res if res is not None else {}
 
     @property
     def _is_valid(self) -> bool:
@@ -125,9 +124,7 @@ class Element:
         Args:
             name: The attribute name (e.g. 'href', 'class', 'value').
         """
-        result = self._context.eval(
-            f"globalThis.__phantom_element_get_attribute({json.dumps(self._handle_id)}, {json.dumps(name)})"
-        )
+        result = self._context.call("element.getAttribute", self._handle_id, name)
         return str(result) if result is not None else None
 
     @_ensure_valid
@@ -142,7 +139,7 @@ class Element:
         submission default action. Links targeting another browsing context,
         downloads, and unsupported form modes are left to the caller.
         """
-        self._context.eval(f"globalThis.__phantom_element_click({json.dumps(self._handle_id)});")
+        self._context.call("element.click", self._handle_id)
         self._page.run_event_loop()
 
     @_ensure_valid
@@ -152,9 +149,7 @@ class Element:
         Dispatches standard input, change, and blur events compatible with
         LinkeDOM, then drains immediate page tasks queued by listeners.
         """
-        self._context.eval(
-            f"globalThis.__phantom_element_type({json.dumps(self._handle_id)}, {json.dumps(text)});"
-        )
+        self._context.call("element.type", self._handle_id, text)
         self._page.run_event_loop()
 
     @_ensure_valid
@@ -167,11 +162,12 @@ class Element:
     ) -> bool:
         """Dispatch an event and drain immediate page tasks queued by listeners."""
         script_result = bool(
-            self._context.eval(
-                "globalThis.__phantom_element_dispatch_event("
-                f"{json.dumps(self._handle_id)}, {json.dumps(event_type)}, "
-                f"{json.dumps(bubbles)}, {json.dumps(cancelable)}"
-                ")"
+            self._context.call(
+                "element.dispatchEvent",
+                self._handle_id,
+                event_type,
+                bubbles,
+                cancelable,
             )
         )
         self._page.run_event_loop()

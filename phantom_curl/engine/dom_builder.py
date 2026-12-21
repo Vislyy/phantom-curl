@@ -1,16 +1,14 @@
-"""
-phantom_curl.engine.dom_builder
+"""phantom_curl.engine.dom_builder
 ==================================
 
 Loads the Linkedom bundle (a lightweight, dependency-free DOM
-implementation) into a JSContext, and provides a simple interface
+implementation) into a DenoContext, and provides a simple interface
 for parsing HTML strings into a live, queryable DOM tree.
 """
 
 from __future__ import annotations
 
 import ipaddress
-import json
 from typing import Optional
 from urllib.parse import SplitResult, urlsplit
 
@@ -19,7 +17,7 @@ from phantom_curl.exceptions import JSRuntimeError, DOMBuildError, EngineInitErr
 
 class DOMBuilder:
     """
-    Wraps a JSContext pre-loaded with Linkedom, allowing HTML strings
+    Wraps a DenoContext pre-loaded with Linkedom, allowing HTML strings
     to be parsed into a live DOM tree that can be queried and
     manipulated via JavaScript.
     """
@@ -46,9 +44,7 @@ class DOMBuilder:
         if not languages:
             raise ValueError("navigator_languages must contain at least one language code")
 
-        self._context.eval(
-            f"globalThis.__phantom_configure_navigator_languages({json.dumps(list(languages))});"
-        )
+        self._context.call("dom.configureNavigatorLanguages", languages)
 
     def _format_host_for_location(self, parsed_url: SplitResult) -> str:
         """Return browser-style ``location.host`` without credentials.
@@ -115,7 +111,7 @@ class DOMBuilder:
             True if parse_html() was successfully called and a document
             is available for querying.
         """
-        result = self._context.eval("typeof document !== 'undefined' && document !== null")
+        result = self._context.call("dom.hasDocument")
         return bool(result)
 
     def serialize(self) -> str:
@@ -133,7 +129,7 @@ class DOMBuilder:
             raise DOMBuildError(message="No document is currently loaded. Call parse_html() first.", html_snippet="")
 
         try:
-            result = self._context.eval("document.documentElement.outerHTML")
+            result = self._context.call("dom.serialize")
             return str(result)
         except JSRuntimeError as e:
             raise DOMBuildError(message=f"Serialization failed: {e.message}", html_snippet="") from e
@@ -161,7 +157,7 @@ class DOMBuilder:
             DOMBuildError: If the underlying JS evaluation fails.
         """
         try:
-            return json.loads(self._context.eval("globalThis.__phantom_get_scripts()"))
+            return self._context.call("dom.getScripts")
         except JSRuntimeError as e:
             raise DOMBuildError(f"Failed to collect document scripts: {e.message}") from e
 
@@ -187,9 +183,7 @@ class DOMBuilder:
         in `globalThis.__phantom_elements`, and returns its handle ID (or None).
         """
         try:
-            result = self._context.eval(
-                f"globalThis.__phantom_query_selector({json.dumps(selector)})"
-            )
+            result = self._context.call("dom.querySelector", selector)
             return str(result) if result is not None else None
         except JSRuntimeError as e:
             raise DOMBuildError(f"query_selector failed for {selector!r}: {e.message}") from e
@@ -200,10 +194,6 @@ class DOMBuilder:
         in `globalThis.__phantom_elements`, and returns a list of handle IDs.
         """
         try:
-            return json.loads(
-                self._context.eval(
-                    f"globalThis.__phantom_query_selector_all({json.dumps(selector)})"
-                )
-            )
+            return self._context.call("dom.querySelectorAll", selector)
         except JSRuntimeError as e:
             raise DOMBuildError(f"query_selector_all failed for {selector!r}: {e.message}") from e

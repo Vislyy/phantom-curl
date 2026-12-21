@@ -2,22 +2,25 @@
  * DOM & Browser Environment Bridge for PhantomCurl Deno Runtime
  *
  * Handles Linkedom HTML parsing, baseline browser globals (`navigator`,
- * `screen`, `Image`, `document.write`), script discovery, and CSS selector
- * handle registration.
+ * `screen`, `Image`, `document.write`), script discovery, and private CSS
+ * selector handle registration (not exposed on `globalThis`).
  */
 
+// @ts-ignore
 import { parseHTML } from "linkedom";
 
 interface ScriptNode {
   getAttribute(name: string): string | null;
   hasAttribute(name: string): boolean;
   textContent: string | null;
+  insertAdjacentHTML(position: string, text: string): void;
 }
 
 export interface PhantomDocument {
   URL?: string;
   referrer: string;
   location?: unknown;
+  currentScript?: unknown;
   documentElement?: { outerHTML: string } | null;
   body?: {
     insertAdjacentHTML(position: string, text: string): void;
@@ -29,7 +32,6 @@ export interface PhantomDocument {
   querySelectorAll(selector: string): Iterable<unknown>;
   write?: (...args: unknown[]) => void;
   writeln?: (...args: unknown[]) => void;
-  __phantom_write_installed?: boolean;
 }
 
 interface PhantomScreen {
@@ -56,16 +58,9 @@ interface PhantomGlobal {
   outerHeight?: number;
   devicePixelRatio?: number;
   Image?: new (width?: number, height?: number) => unknown;
-  __phantom_document?: PhantomDocument;
-  __phantom_current_script?: {
-    insertAdjacentHTML(position: string, text: string): void;
-  } | null;
-  __phantom_elements?: Record<string, unknown>;
-  __phantom_id_counter?: number;
-  __phantom_scripts_wm?: WeakMap<object, string>;
 }
 
-interface ScriptEntry {
+export interface ScriptEntry {
   script_type: "external" | "inline";
   code_type: string;
   src?: string;
@@ -74,6 +69,12 @@ interface ScriptEntry {
 }
 
 const phantomGlobal = globalThis as unknown as PhantomGlobal;
+
+// Private module-scoped DOM registries (invisible to untrusted page scripts).
+let elementRegistry: Record<string, unknown> = Object.create(null);
+let idCounter = 0;
+let scriptsWeakMap = new WeakMap<object, string>();
+let currentScriptNode: ScriptNode | null = null;
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -144,15 +145,10 @@ export function configureNavigatorLanguages(languages: string[]): void {
 }
 
 function installDocumentWrite(doc: PhantomDocument): void {
-  if (doc.__phantom_write_installed) {
-    return;
-  }
-
   const writeImpl = (args: unknown[], addNewline: boolean): void => {
     const markup = args.map((arg) => String(arg)).join("") + (addNewline ? "\n" : "");
-    const currentScript = phantomGlobal.__phantom_current_script ?? null;
-    if (currentScript) {
-      currentScript.insertAdjacentHTML("afterend", markup);
+    if (currentScriptNode) {
+      currentScriptNode.insertAdjacentHTML("afterend", markup);
       return;
     }
     doc.body?.insertAdjacentHTML("beforeend", markup);
@@ -160,17 +156,41 @@ function installDocumentWrite(doc: PhantomDocument): void {
 
   doc.write = (...args: unknown[]): void => writeImpl(args, false);
   doc.writeln = (...args: unknown[]): void => writeImpl(args, true);
-  doc.__phantom_write_installed = true;
 }
 
-function ensureElementRegistry(): Record<string, unknown> {
-  if (!phantomGlobal.__phantom_elements) {
-    phantomGlobal.__phantom_elements = Object.create(null) as Record<string, unknown>;
+export function getElementByHandle(handleId: string): unknown {
+  return Object.prototype.hasOwnProperty.call(elementRegistry, handleId)
+    ? elementRegistry[handleId]
+    : null;
+}
+
+export function setCurrentScript(nodeId: string | null, isClassic: boolean): void {
+  const doc = phantomGlobal.document;
+  if (nodeId === null) {
+    currentScriptNode = null;
+    if (doc) {
+      doc.currentScript = null;
+    }
+    return;
   }
-  if (phantomGlobal.__phantom_id_counter === undefined) {
-    phantomGlobal.__phantom_id_counter = 0;
+
+  const node = getElementByHandle(nodeId) as ScriptNode | null;
+  currentScriptNode = node;
+  if (doc) {
+    doc.currentScript = isClassic ? node : null;
   }
-  return phantomGlobal.__phantom_elements;
+}
+
+export function hasDocument(): boolean {
+  return typeof phantomGlobal.document !== "undefined" && phantomGlobal.document !== null;
+}
+
+export function serializeDocument(): string {
+  const doc = phantomGlobal.document;
+  if (!doc?.documentElement) {
+    throw new ReferenceError("document is not defined");
+  }
+  return doc.documentElement.outerHTML;
 }
 
 export function initDOM(html: string, url: string, referrer?: string | null): void {
@@ -193,10 +213,11 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   phantomGlobal.document = document;
   phantomGlobal.window = windowProxy;
   phantomGlobal.location = windowProxy.location;
-  phantomGlobal.__phantom_document = document;
-  phantomGlobal.__phantom_elements = Object.create(null) as Record<string, unknown>;
-  phantomGlobal.__phantom_id_counter = 0;
-  phantomGlobal.__phantom_scripts_wm = new WeakMap<object, string>();
+
+  elementRegistry = Object.create(null);
+  idCounter = 0;
+  scriptsWeakMap = new WeakMap<object, string>();
+  currentScriptNode = null;
 
   Object.defineProperty(globalThis, "self", {
     get: () => windowProxy,
@@ -247,17 +268,11 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   }
 }
 
-export function getDocumentScripts(): string {
+export function getDocumentScripts(): ScriptEntry[] {
   const doc = phantomGlobal.document;
   if (!doc) {
-    return "[]";
+    return [];
   }
-
-  const elements = ensureElementRegistry();
-  if (!phantomGlobal.__phantom_scripts_wm) {
-    phantomGlobal.__phantom_scripts_wm = new WeakMap<object, string>();
-  }
-  const scriptsMap = phantomGlobal.__phantom_scripts_wm;
 
   const out: ScriptEntry[] = [];
   const nodes = Array.from(doc.querySelectorAll("script")) as ScriptNode[];
@@ -276,18 +291,17 @@ export function getDocumentScripts(): string {
       continue;
     }
 
-    let id = scriptsMap.get(script as unknown as object);
+    let id = scriptsWeakMap.get(script as unknown as object);
     if (!id) {
-      phantomGlobal.__phantom_id_counter = (phantomGlobal.__phantom_id_counter ?? 0) + 1;
-      id = `script_${phantomGlobal.__phantom_id_counter}`;
-      scriptsMap.set(script as unknown as object, id);
+      id = `script_${++idCounter}`;
+      scriptsWeakMap.set(script as unknown as object, id);
     }
 
-    elements[id] = script;
+    elementRegistry[id] = script;
     out.push({ ...entry, node_id: id });
   }
 
-  return JSON.stringify(out);
+  return out;
 }
 
 export function querySelectorHandle(selector: string): string | null {
@@ -301,37 +315,21 @@ export function querySelectorHandle(selector: string): string | null {
     return null;
   }
 
-  const elements = ensureElementRegistry();
-  phantomGlobal.__phantom_id_counter = (phantomGlobal.__phantom_id_counter ?? 0) + 1;
-  const id = `elem_${phantomGlobal.__phantom_id_counter}`;
-  elements[id] = elem;
+  const id = `elem_${++idCounter}`;
+  elementRegistry[id] = elem;
   return id;
 }
 
-export function querySelectorAllHandles(selector: string): string {
+export function querySelectorAllHandles(selector: string): string[] {
   const doc = phantomGlobal.document;
   if (!doc) {
     throw new ReferenceError("document is not defined");
   }
 
-  const elements = ensureElementRegistry();
   const elems = Array.from(doc.querySelectorAll(selector));
-  const ids = elems.map((elem) => {
-    phantomGlobal.__phantom_id_counter = (phantomGlobal.__phantom_id_counter ?? 0) + 1;
-    const id = `elem_${phantomGlobal.__phantom_id_counter}`;
-    elements[id] = elem;
+  return elems.map((elem) => {
+    const id = `elem_${++idCounter}`;
+    elementRegistry[id] = elem;
     return id;
   });
-  return JSON.stringify(ids);
-}
-
-/**
- * Register DOM helper hooks on `globalThis` for Python's `DOMBuilder`.
- */
-export function registerDomBridge(): void {
-  const g = globalThis as Record<string, unknown>;
-  g.__phantom_configure_navigator_languages = configureNavigatorLanguages;
-  g.__phantom_get_scripts = getDocumentScripts;
-  g.__phantom_query_selector = querySelectorHandle;
-  g.__phantom_query_selector_all = querySelectorAllHandles;
 }

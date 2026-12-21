@@ -1,11 +1,11 @@
 /**
  * Storage Bridge for PhantomCurl Deno Runtime
- * 
+ *
  * Implements W3C Web Storage API (localStorage and sessionStorage)
  * with mutation tracking so Python can persist changes back to the session.
  */
 
-type StorageOperation =
+export type StorageOperation =
   | { type: "set"; key: string; value: string }
   | { type: "remove"; key: string }
   | { type: "clear" };
@@ -62,10 +62,10 @@ export class PhantomStorage implements Storage {
     return position < keys.length ? keys[position] : null;
   }
 
-  [name: string]: any;
+  [name: string]: unknown;
 }
 
-// Global operation queues for Python synchronization
+// Private operation queues for Python synchronization
 let pendingLocalStorageOperations: StorageOperation[] = [];
 let pendingSessionStorageOperations: StorageOperation[] = [];
 
@@ -82,15 +82,16 @@ export function installLocalStorage(entries: [string, string][]): void {
     enumerable: true,
   });
 
-  if ((globalThis as any).window) {
-    (globalThis as any).window.localStorage = storage;
+  const win = (globalThis as Record<string, unknown>).window as Record<string, unknown> | undefined;
+  if (win) {
+    win.localStorage = storage;
   }
 }
 
-export function takeLocalStorageOperations(): string {
+export function takeLocalStorageOperations(): StorageOperation[] {
   const ops = pendingLocalStorageOperations;
   pendingLocalStorageOperations = [];
-  return JSON.stringify(ops);
+  return ops;
 }
 
 export function installSessionStorage(entries: [string, string][]): void {
@@ -106,24 +107,14 @@ export function installSessionStorage(entries: [string, string][]): void {
     enumerable: true,
   });
 
-  if ((globalThis as any).window) {
-    (globalThis as any).window.sessionStorage = storage;
+  const win = (globalThis as Record<string, unknown>).window as Record<string, unknown> | undefined;
+  if (win) {
+    win.sessionStorage = storage;
   }
 }
 
-export function takeSessionStorageOperations(): string {
+export function takeSessionStorageOperations(): StorageOperation[] {
   const ops = pendingSessionStorageOperations;
   pendingSessionStorageOperations = [];
-  return JSON.stringify(ops);
-}
-
-/**
- * Register functions onto globalThis so Python `eval()` can call them.
- */
-export function registerStorageBridge(): void {
-  const g = globalThis as any;
-  g.__phantom_install_local_storage = installLocalStorage;
-  g.__phantom_take_local_storage_operations = takeLocalStorageOperations;
-  g.__phantom_install_session_storage = installSessionStorage;
-  g.__phantom_take_session_storage_operations = takeSessionStorageOperations;
+  return ops;
 }

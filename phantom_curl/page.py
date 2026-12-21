@@ -20,7 +20,6 @@ calling goto() again replaces the previously loaded document.
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 
@@ -45,7 +44,7 @@ class Page:
     A single virtual browser tab combining a JS execution context and
     a live DOM document.
 
-    Page ties together the Environment Layer (JSContext + DOMBuilder)
+    Page ties together the Environment Layer (DenoContext + DOMBuilder)
     with the Network Layer, using a shared NetworkSession so that
     cookies set during regular HTTP requests (e.g. via PhantomClient)
     are visible to requests made from within this page, and vice versa.
@@ -207,37 +206,37 @@ class Page:
             self.url,
             self._origin_policy,
         )
-        self._context.eval("globalThis.__phantom_install_fetch();")
+        self._context.call("network.installFetch")
 
     def _install_xhr_bridge(self) -> None:
         """Expose the supported asynchronous XMLHttpRequest subset to page scripts."""
         if self._fetch_interceptor is None:
             return
 
-        self._context.eval("globalThis.__phantom_install_xhr();")
+        self._context.call("network.installXhr")
 
     def _install_navigation_bridge(self) -> None:
         """Install location navigation interception for page scripts."""
-        self._context.eval("globalThis.__phantom_install_navigation();")
+        self._context.call("navigation.install")
 
     def _install_history_bridge(self) -> None:
         """Install the JSON-state subset of the History API for SPA routing."""
-        self._context.eval("globalThis.__phantom_install_history();")
+        self._context.call("history.install")
 
     def _initialize_form_control_defaults(self) -> None:
         """Synchronize parsed checked attributes with Linkedom control properties."""
-        self._context.eval("globalThis.__phantom_init_form_controls();")
+        self._context.call("forms.initDefaults")
 
     def _install_document_lifecycle(self) -> None:
         """Install page-load events and the matching document.readyState values."""
-        self._context.eval("globalThis.__phantom_install_lifecycle();")
+        self._context.call("lifecycle.install")
 
     def _finish_document_loading(self) -> None:
         """Dispatch the supported document lifecycle events after page scripts."""
-        self._context.eval("globalThis.__phantom_fire_dom_content_loaded();")
+        self._context.call("lifecycle.fireDomContentLoaded")
         self._drain_runtime()
         self._execute_pending_scripts()
-        self._context.eval("globalThis.__phantom_fire_window_load();")
+        self._context.call("lifecycle.fireWindowLoad")
         self._drain_runtime()
         self._execute_pending_scripts()
 
@@ -247,9 +246,7 @@ class Page:
             return
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
-        self._context.eval(
-            f"globalThis.__phantom_install_cookie_bridge({json.dumps(cookie_string)});"
-        )
+        self._context.call("cookies.install", cookie_string)
 
     def _install_local_storage_bridge(self) -> None:
         """Install the page localStorage facade from the session's origin state."""
@@ -259,9 +256,7 @@ class Page:
             for name, value in local_storage.items()
         ]
 
-        self._context.eval(
-            f"globalThis.__phantom_install_local_storage({json.dumps(local_storage_entries)});"
-        )
+        self._context.call("storage.installLocal", local_storage_entries)
 
     def _install_session_storage_bridge(self) -> None:
         """Install the page sessionStorage facade from the..."""
@@ -271,9 +266,7 @@ class Page:
             for name, value in session_storage.items()
         ]
 
-        self._context.eval(
-            f"globalThis.__phantom_install_session_storage({json.dumps(session_storage_entries)});"
-        )
+        self._context.call("storage.installSession", session_storage_entries)
 
     def _install_timer_bridge(self) -> None:
         """Install the page-local timer APIs before page scripts run."""
@@ -284,14 +277,14 @@ class Page:
         if self.url is None:
             return
 
-        writes = json.loads(self._context.eval("globalThis.__phantom_take_cookie_writes()"))
+        writes = self._context.call("cookies.takeWrites")
         for cookie_string in writes:
             if not isinstance(cookie_string, str):
                 raise InterceptorError("cookie bridge received invalid cookie data")
             self._session.cookies.set_document_cookie(cookie_string, self.url)
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
-        self._context.eval(f"globalThis.__phantom_replace_document_cookie({json.dumps(cookie_string)});")
+        self._context.call("cookies.replace", cookie_string)
 
     def _flush_fetch_requests(self) -> bool:
         """Send queued fetch requests and report whether the queue contained work."""
@@ -302,7 +295,7 @@ class Page:
         while True:
             self._context.execute_pending_jobs()
             self._flush_cookie_writes()
-            pending = json.loads(self._context.eval("globalThis.__phantom_take_fetches()"))
+            pending = self._context.call("network.takeFetches")
             if not pending:
                 return processed_request
 
@@ -313,11 +306,7 @@ class Page:
                 processed_request = True
                 result = self._fetch_interceptor.handle(request)
                 self._flush_cookie_writes()
-                self._context.eval(
-                    "globalThis.__phantom_complete_fetch("
-                    f"{request['id']}, {json.dumps(json.dumps(result))}"
-                    ");"
-                )
+                self._context.call("network.completeFetch", request["id"], result)
 
     def _flush_xhr_requests(self) -> bool:
         """Send queued XMLHttpRequests and report whether the queue contained work."""
@@ -328,7 +317,7 @@ class Page:
         while True:
             self._context.execute_pending_jobs()
             self._flush_cookie_writes()
-            pending = json.loads(self._context.eval("globalThis.__phantom_take_xhrs()"))
+            pending = self._context.call("network.takeXhrs")
             if not pending:
                 return processed_request
 
@@ -339,16 +328,12 @@ class Page:
                 processed_request = True
                 result = self._fetch_interceptor.handle(request)
                 self._flush_cookie_writes()
-                self._context.eval(
-                    "globalThis.__phantom_complete_xhr("
-                    f"{request['id']}, {json.dumps(json.dumps(result))}"
-                    ");"
-                )
+                self._context.call("network.completeXhr", request["id"], result)
 
     def _flush_local_storage_operations(self) -> None:
         """Persist localStorage mutations queued by the current JS context."""
-        raw_operations = self._context.eval("__phantom_take_local_storage_operations()")
-        operations = json.loads(raw_operations)
+        raw_operations = self._context.call("storage.takeLocalOps")
+        operations = raw_operations
 
         for operation in operations:
             if not isinstance(operation, dict):
@@ -371,8 +356,8 @@ class Page:
 
     def _flush_session_storage_operations(self) -> None:
         """Persist sessionStorage mutations queued by the current JS context"""
-        raw_operations = self._context.eval("__phantom_take_session_storage_operations()")
-        operations = json.loads(raw_operations)
+        raw_operations = self._context.call("storage.takeSessionOps")
+        operations = raw_operations
 
         session_storage = self._session_storage.setdefault(self.origin, {})
 
@@ -399,7 +384,7 @@ class Page:
         if self.url is None or self._context_instance is None:
             return None
 
-        pending_navigations = json.loads(self._context.eval("__phantom_take_navigations()"))
+        pending_navigations = self._context.call("navigation.takePending")
         if not pending_navigations:
             return None
 
@@ -501,12 +486,7 @@ class Page:
     def _execute_script(self, entry, url):
         is_classic_script = entry["code_type"] != "module"
 
-        self._context.eval(
-            f"""
-            globalThis.__phantom_current_script = globalThis.__phantom_elements[{json.dumps(entry['node_id'])}];
-            globalThis.document.currentScript = {"globalThis.__phantom_current_script" if is_classic_script else "null"};
-            """
-        )
+        self._context.call("dom.setCurrentScript", entry["node_id"], is_classic_script)
         try:
             if entry["code_type"] == "module":
                 try:
@@ -552,10 +532,7 @@ class Page:
                     )
                     self.script_errors.append(e)
         finally:
-            self._context.eval(
-                "globalThis.__phantom_current_script = null;"
-                "globalThis.document.currentScript = null;"
-            )
+            self._context.call("dom.setCurrentScript", None, False)
 
     def goto(self, url: str) -> Response:
         """

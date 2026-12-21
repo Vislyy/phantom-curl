@@ -68,12 +68,11 @@ export function installTimerBridge(): void {
   };
 }
 
-export function takeDueTimers(): string {
+export function takeDueTimers(): number[] {
   const now = Date.now();
-  const due = Object.keys(timers)
+  return Object.keys(timers)
     .map(Number)
     .filter((id) => timers[id].due <= now);
-  return JSON.stringify(due);
 }
 
 export function runTimer(id: number): void {
@@ -98,15 +97,4 @@ export function nextTimerDelay(): number | null {
   }
   const earliestDue = Math.min(...entries.map((entry) => entry.due));
   return Math.max(0, earliestDue - Date.now());
-}
-
-/**
- * Expose timer bridge hooks on `globalThis` so Python's `TimerBridge` can drive them.
- */
-export function registerTimerBridge(): void {
-  const g = globalThis as Record<string, unknown>;
-  g.__phantom_install_timers = installTimerBridge;
-  g.__phantom_take_due_timers = takeDueTimers;
-  g.__phantom_run_timer = runTimer;
-  g.__phantom_next_timer_delay = nextTimerDelay;
 }
