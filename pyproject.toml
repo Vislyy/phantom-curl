@@ -12,7 +12,7 @@ license = {file = "LICENSE"}
 authors = [
     { name = "Vislyy", email = "visslyxd@gmail.com" }
 ]
-keywords = ["scraping", "curl-cffi", "quickjs", "tls-impersonation", "dom"]
+keywords = ["scraping", "curl-cffi", "tls-impersonation", "dom"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
