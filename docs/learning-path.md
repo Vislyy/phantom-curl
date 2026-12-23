@@ -61,8 +61,8 @@ it is still in the JavaScript queue, but cannot interrupt an already running
 blocking HTTP request. The bridge deliberately does not implement CORS,
 redirects, streams, or `Request`.
 
-Research topics: QuickJS Python `add_callable`, JSON serialization across a
-language boundary, URL joining, and QuickJS pending jobs/microtasks.
+Research topics: JSON-RPC across a Python/Deno process boundary, URL joining,
+and Promise microtasks / deterministic timer queues.
 
 For a detailed walkthrough of the `Headers` bridge, see
 [Headers and the fetch bridge](learning/headers-fetch-bridge.md). For the
@@ -79,15 +79,16 @@ Done means:
   allowed by `OriginPolicy`;
 - a local HTTP-server test proves the behavior.
 
-## 4. ESM loading (implemented subset)
+## 4. ESM loading (implemented via native Deno/V8 + local proxy)
 
-The current loader resolves static same-origin imports, caches a module URL
-for one page navigation, and reports missing module URLs with their importer.
-It intentionally does not support dynamic imports, re-exports, top-level
-`await`, or live bindings.
+`ModuleLoader` runs `<script type="module">` natively in Deno (V8) through a
+per-navigation loopback `ModuleProxyServer` (`--allow-import=127.0.0.1:<port>`,
+no `--allow-net`), enforcing `OriginPolicy` and routing all module HTTP requests
+through `NetworkSession` (`curl_cffi`).
 
-Research topics: QuickJS module evaluation API, static versus dynamic imports,
-module cache, relative URL resolution, import cycles, and source provenance.
+Research topics: ES module linking and live bindings, static versus dynamic
+imports, V8 module caching, relative URL resolution, import cycles, and Deno
+permission boundaries.
 
 Done means:
 
