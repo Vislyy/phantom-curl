@@ -592,16 +592,6 @@ def test_page_reports_a_tdz_read_from_a_live_cyclic_binding(phantom_client, http
     assert ("Cannot access 'a' before initialization" in error or "a is not initialized" in error)
 
 
-def test_page_reports_an_excerpt_for_unsupported_esm_syntax(phantom_client, http_server: str) -> None:
-    page = phantom_client.new_page(f"{http_server}/unsupported-module-page/")
-
-    assert len(page.script_errors) == 1
-    error = str(page.script_errors[0])
-    assert "unsupported-export.js" in error
-    assert "unsupported ESM syntax near" in error
-    assert "export async function* load()" in error
-
-
 def test_page_reports_the_module_execution_error_load_chain(phantom_client, http_server: str) -> None:
     page = phantom_client.new_page(f"{http_server}/module-execution-error-page/")
 

@@ -28,7 +28,7 @@ from urllib.parse import urljoin, urlsplit
 
 from phantom_curl.bridge.interceptor import FetchInterceptor
 from phantom_curl.bridge.event_loop import TimerBridge
-from phantom_curl.bridge.module_loader import ModuleLoader
+from phantom_curl.bridge.module_server import ModuleLoader, ModuleProxyServer
 from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.engine.dom_builder import DOMBuilder
 from phantom_curl.element import Element
@@ -87,6 +87,7 @@ class Page:
         self._context_instance: Optional[DenoContext] = None
         self._dom_builder_instance: Optional[DOMBuilder] = None
         self._fetch_interceptor: Optional[FetchInterceptor] = None
+        self._module_proxy: Optional[ModuleProxyServer] = None
         self._module_loader: Optional[ModuleLoader] = None
         self._timer_bridge: Optional[TimerBridge] = None
         self._automatic_navigation_depth = 0
@@ -129,6 +130,9 @@ class Page:
         self._dom_builder_instance = None
         self._fetch_interceptor = None
         self._module_loader = None
+        if self._module_proxy is not None:
+            self._module_proxy.close()
+            self._module_proxy = None
         self._timer_bridge = None
 
     def close(self) -> None:
@@ -188,13 +192,17 @@ class Page:
         if self._closed:
             raise JSRuntimeError("Cannot use a closed Page")
         self._close_runtime()
-        context = DenoContext()
+        if self.url is not None and self.url.startswith(("http://", "https://")):
+            self._module_proxy = ModuleProxyServer(self._session, self.url, self._origin_policy)
+        import_host = self._module_proxy.host if self._module_proxy is not None else None
+        context = DenoContext(import_host=import_host)
         self._context_instance = context
         self._dom_builder_instance = DOMBuilder(
             context,
             navigator_languages=self._stealth_config.languages,
         )
         self._executed_scripts_ids = set()
+
 
     def _install_fetch_bridge(self) -> None:
         """Expose the supported asynchronous fetch subset to page scripts."""
@@ -442,10 +450,10 @@ class Page:
 
     def _install_module_loader(self) -> None:
         """Create the page-local module loader before page scripts execute."""
-        if self.url is not None:
+        if self.url is not None and self._module_proxy is not None:
             self._module_loader = ModuleLoader(
                 self._context,
-                self._session,
+                self._module_proxy,
                 self.url,
                 self._origin_policy,
             )

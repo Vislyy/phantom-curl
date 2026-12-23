@@ -90,6 +90,11 @@ const rpcHandlers: Record<string, RpcHandler> = {
   // Batch page setup (optional single-roundtrip helper)
   "page.init": (options) => initPageBridges((options ?? {}) as PageInitOptions),
 
+  // Native V8 ES Modules
+  "module.import": async (url) => {
+    await import(String(url));
+  },
+
   // Timers
   "timers.install": () => installTimerBridge(),
   "timers.takeDue": () => takeDueTimers(),
@@ -248,7 +253,7 @@ function handleInitDOM(request: InitDOMRequest): ResultResponse | ErrorResponse 
   }
 }
 
-function handleCall(request: CallRequest): ResultResponse | ErrorResponse {
+async function handleCall(request: CallRequest): Promise<ResultResponse | ErrorResponse> {
   const handler = Object.prototype.hasOwnProperty.call(rpcHandlers, request.method)
     ? rpcHandlers[request.method]
     : undefined;
@@ -263,7 +268,7 @@ function handleCall(request: CallRequest): ResultResponse | ErrorResponse {
 
   try {
     const args = Array.isArray(request.args) ? request.args : [];
-    const result = handler(...args);
+    const result = await handler(...args);
     return {
       type: "result",
       value: serializeValue(result),

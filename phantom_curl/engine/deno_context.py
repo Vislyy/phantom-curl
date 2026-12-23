@@ -44,6 +44,7 @@ class DenoContext:
         self,
         time_limit: float = 5.0,
         memory_limit: int = 64 * 1024 * 1024,  # 64 MB
+        import_host: Optional[str] = None
     ) -> None:
         """
         Creates a new isolated Deno execution context.
@@ -87,8 +88,10 @@ class DenoContext:
             "--lock",
             self._LOCK_PATH,
             f"--v8-flags=--max-old-space-size={memory_mb}",
-            self._RUNTIME_PATH,
         ]
+        if import_host is not None:
+            command.append(f"--allow-import={import_host}")
+        command.append(self._RUNTIME_PATH)
 
         try:
             self._process = subprocess.Popen(

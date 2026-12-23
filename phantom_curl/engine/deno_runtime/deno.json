@@ -5,8 +5,7 @@
     "check": "deno check runtime.ts ipc.ts dom.ts elements.ts storage.ts timers.ts network.ts navigation.ts"
   },
   "imports": {
-    "linkedom": "npm:linkedom@0.18.5",
-    "@std/streams/text-line-stream": "jsr:@std/streams@1.1.2/text-line-stream"
+    "linkedom": "npm:linkedom@0.18.5"
   },
   "compilerOptions": {
     "strict": true,
