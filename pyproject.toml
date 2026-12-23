@@ -22,7 +22,7 @@ classifiers = [
 
 dependencies = [
     "curl_cffi>=0.6.0",
-    "deno-bin>=2.0.0",
+    "deno>=2.0.0",
     "language-tags>=1.2.0",
 ]
 

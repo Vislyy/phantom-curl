@@ -74,7 +74,7 @@ with PhantomClient(
 
 ## 📦 Installation
 
-PhantomCurl has not been published to PyPI yet. Install the current version from the repository (`deno-bin` bundles the Deno binary automatically):
+PhantomCurl has not been published to PyPI yet. Install the current version from the repository (the `deno` PyPI package bundles the Deno binary automatically):
 
 ```bash
 pip install "git+https://github.com/Vislyy/phantom-curl.git"
