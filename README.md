@@ -1,52 +1,50 @@
 # 🕵️‍♂️ PhantomCurl
 
-**PhantomCurl** is a Python library for HTTP requests with TLS impersonation and a lightweight HTML/JavaScript environment powered by `curl_cffi`, QuickJS, and Linkedom.
+**PhantomCurl** is a Python library for HTTP requests with TLS impersonation and a lightweight HTML/JavaScript environment powered by `curl_cffi`, **Deno**, and **Linkedom**.
 
-No Selenium, Playwright, or external browser driver. It can parse a page, run supported classic scripts and static ES modules, and inspect or modify its DOM from Python. It deliberately implements a documented browser-like subset rather than claiming to replace a full browser.
+No Selenium, Playwright, or full browser binary. It can parse a page, run classic scripts and native V8 ES modules inside a sandboxed Deno subprocess, and inspect or modify its DOM from Python. It deliberately implements a documented browser-like subset rather than claiming to replace a full browser.
 
 > [!WARNING]
-> **Project status: educational and experimental.** PhantomCurl is a learning project and is not feature-complete or ready for production use. Its JavaScript, DOM, networking, and ES-module support intentionally cover only documented subsets; complex websites may fail or behave differently from a real browser.
+> **Project status: educational and experimental.** PhantomCurl is a learning project and is not feature-complete or ready for production use. Its JavaScript, DOM, networking, and browser API support intentionally cover only documented subsets; complex websites may fail or behave differently from a real browser.
 
 ## 🎯 Why PhantomCurl?
 
-- **The `requests`/`httpx` problem:** They can't execute JS. Many sites render content via React/Vue.
-- **The Selenium/Playwright problem:** They are heavy, require installing browsers, eat RAM, and are easily detected.
-- **The PhantomCurl solution:** A lightweight context (QuickJS) that parses HTML into a DOM tree, executes a supported JavaScript subset, and combines it with the browser-like TLS profiles provided by `curl_cffi`.
+- **The `requests`/`httpx` problem:** They can't execute JS. Many sites render content or compute tokens in JavaScript.
+- **The Selenium/Playwright problem:** Full browsers eat ~500+ MB of RAM across 10+ processes and ship >500 MB binaries.
+- **The PhantomCurl solution:** A sandboxed **Deno** (V8) subprocess (~50 MB RAM, single process) paired with **Linkedom** for DOM manipulation and **`curl_cffi`** for browser-like TLS impersonation.
 
 ## ✨ Key Features
 
 - 🚀 **TLS impersonation:** `curl_cffi` browser profiles such as Chrome and Safari.
-- 🧠 **Embedded JavaScript:** QuickJS runs classic scripts and a limited static ES-module subset directly in the Python process.
-- 🏗️ **DOM interaction:** Linkedom supports selectors, attributes, clicks, text input, and DOM changes.
+- 🧠 **Sandboxed Deno (V8) JavaScript runtime:** runs classic scripts and **native V8 ES modules** in an isolated subprocess with zero filesystem/network/env permissions (`--no-prompt`, `globalThis.Deno` hidden) and typed JSON-RPC between Python and TypeScript bridges.
+- 📦 **Native ES modules via local proxy:** `<script type="module">` scripts execute natively in V8 (supporting live bindings, cycles, re-exports, async generators, `top-level await`, and dynamic `import()`) while all actual module HTTP fetches are routed through Python's `curl_cffi` session and `OriginPolicy` via `--allow-import=127.0.0.1:<port>` (without granting `--allow-net`).
+- 🏗️ **DOM interaction:** Linkedom supports selectors, attributes, clicks, text input, `document.write()`, and live DOM changes.
 - 🍪 **Shared session cookies:** requests, pages, `document.cookie`, and page `fetch()` use the same cookie jar.
 - 🌐 **Page fetch:** Promise-based `fetch()` supports common HTTP methods, request/response `Headers`, string-field `FormData`, queued-request cancellation with `AbortController`, and an explicit cross-origin allowlist.
 - 📮 **Page XHR:** asynchronous `XMLHttpRequest` supports textual requests and responses, headers, ready-state callbacks, load/error/abort handlers, and the same cross-origin policy as `fetch()`.
 - 💾 **Origin-scoped local storage:** `localStorage` persists across new pages for the same origin and is included in `StorageState` exports.
 - 🗃️ **Page-scoped session storage:** `sessionStorage` persists across navigations of one `Page`, but is isolated from other pages and exports.
-- 🔗 **Browser URL APIs:** `URL` resolves relative addresses and exposes common URL fields; `URLSearchParams` reads and mutates query strings.
+- 🔗 **Native Web APIs:** `URL`, `URLSearchParams`, `Headers`, `FormData`, `AbortController`, `AbortSignal`, `performance`, and baseline `Image` / `screen` / `navigator` globals.
 - 🧭 **SPA History API:** `history.pushState()`, `replaceState()`, `back()`, `forward()`, and `go()` update same-origin client-side routes without fetching a new document.
-- 🖼️ **Baseline image API:** `new Image()` creates a detached DOM `<img>` for scripts that configure images before inserting them.
-- ⏱️ **Baseline timing API:** `performance.timeOrigin` and `performance.now()` are available to page scripts.
 - 🖱️ **DOM events:** Python can click, type, and dispatch custom events; registered JavaScript handlers run in the page context.
-- ⏳ **Page tasks:** Promise jobs and timers are drained by the page runtime; `location.href` and `location.assign()` can queue a page navigation, while `document.write()` and dynamically inserted supported scripts are executed after runtime work.
+- ⏳ **Page tasks:** Promise microtasks and deterministic timers are drained by the page runtime; `location.href`, `location.assign()`, and `location.replace()` can queue a page navigation, while `document.write()` and dynamically inserted scripts are executed after runtime work.
 - 📄 **Document lifecycle:** page scripts can use `document.readyState`, `DOMContentLoaded`, and `window.load`.
 - 🔁 **Retry policy:** retry transient network failures and selected HTTP status codes with exponential backoff.
 - 📦 **Portable session state:** export cookies and origin-scoped local storage to JSON and restore them in another client.
-- 🔒 **Execution limits:** each page JavaScript context has time and memory limits.
+- 🔒 **Execution limits:** each `DenoContext` enforces an execution `time_limit` and V8 `memory_limit` (`--max-old-space-size`).
 
 ## Current limitations
 
-- This is not a browser replacement. CORS, streaming fetch bodies, complete browser-fingerprint spoofing, and CAPTCHA solving are not implemented.
+- This is not a browser replacement. Layout/rendering, CSS computation (`getComputedStyle`), CORS preflights, streaming fetch bodies, complete browser-fingerprint spoofing, and CAPTCHA solving are not implemented.
 - `localStorage` supports `getItem()`, `setItem()`, `removeItem()`, `clear()`, `key()`, and `length`. It does not support named-property access such as `localStorage.theme`, `StorageEvent`, or synchronizing writes into pages that were already created.
 - `sessionStorage` has the same supported methods, but belongs to one `Page` and its origins. It survives `page.goto()` in that page, is isolated from other `Page` objects, and is not included in `StorageState`.
-- `URL` and `URLSearchParams` support common HTTP(S) URL construction, relative resolution, fields, query mutation, and iteration. They do not implement object-URL helpers or every WHATWG URL parsing edge case, such as internationalized domain names and malformed percent escapes.
-- `Image` creates a detached `<img>` element, but it does not load, decode, or render image files and it does not dispatch image `load` or `error` events. `performance` only provides `timeOrigin` and `now()`; resource, navigation, and user-timing entries are unavailable.
-- `history` stores JSON-serializable state only and its entries live only for the current document. It supports same-origin route updates and `popstate` from `back()`/`forward()`/`go()`, but not browser session history across documents, `go(0)` reloads, structured-clone edge cases, scroll restoration, or hash-change events.
+- `Image` creates a detached `<img>` element, but it does not load, decode, or render image files and it does not dispatch image `load` or `error` events.
+- `history` stores JSON-serializable state only and its entries live only for the current document. It supports same-origin route updates and `popstate` from `back()`/`forward()`/`go()`, but not browser session history across documents, `go(0)` reloads, scroll restoration, or hash-change events.
 - The document lifecycle follows the supported script-loading model only: `readyState` changes from `loading` to `interactive` and `complete` while `DOMContentLoaded` and `load` are dispatched. Parser-blocking/deferred/async script distinctions, subresource loading, and load-event timing based on images or stylesheets are not modeled.
-- `fetch()` is same-origin by default. `OriginPolicy` can allow specific target origins or all HTTP(S) origins, but it is not browser CORS: PhantomCurl performs neither preflights nor `Access-Control-Allow-*` checks. Cross-origin requests still use the session's normal domain-based cookie jar; browser `credentials` modes are not implemented. Fetch accepts plain-object headers, the implemented `Headers` subset, and string-field `FormData`, which it sends as `multipart/form-data`. `FormData` does not yet support `Blob`, `File`, or construction from an HTML `<form>`. Responses expose a mutable `Headers` snapshot but hide `Set-Cookie`; `Request` objects and redirects are not implemented. An `AbortController` can cancel a queued fetch before Python begins its HTTP request, but cannot interrupt an already running blocking request.
-- `XMLHttpRequest` supports asynchronous text requests only: `open()`, `setRequestHeader()`, `send()`, `abort()`, response-header getters, ready states, and the `onreadystatechange`, `onload`, `onerror`, and `onabort` properties. It uses the same URL validation and `OriginPolicy` as `fetch()`. Synchronous XHR, `addEventListener()`, upload progress, `Blob`/`ArrayBuffer`/`Document` response types, timeouts, credentials modes, and interrupting an already running request are unsupported.
-- ES modules support static same-origin imports by default and use `OriginPolicy` for explicitly allowed cross-origin modules. Named/default/namespace and side-effect imports, common default exports, named/star/namespace re-exports (`export * as name from ...`), dependency-before-module-body execution, and live export properties through namespace objects are available. Named/default import bindings and full ESM evaluation semantics for complex cycles remain unsupported, alongside dynamic imports, top-level `await`, and `import.meta`; see [the ModuleLoader walkthrough](docs/module-loader-walkthrough.md) for the exact boundary.
-- Event listeners run synchronously when JavaScript or `Element` triggers an event. `Element.click()`, `type()`, and `dispatch_event()` automatically drain queued fetches, Promise jobs, and zero-delay timers. Supported scripts inserted during that work are then discovered and executed. Call `page.run_event_loop(timeout)` only for timers scheduled in the future; queued `location.href`, `location.assign()`, and `location.replace()` navigations are followed automatically once the current page operation finishes. `location.replace()` currently has the same document-level effect as `assign()` because full browser session history is not implemented. `Element.click()` follows a normal `<a href>` or supported GET form unless an event handler cancels it. Form POST, files, validation, complex controls, download links, and links targeting another context remain unsupported.
+- `fetch()` is same-origin by default. `OriginPolicy` can allow specific target origins or all HTTP(S) origins, but it is not browser CORS: PhantomCurl performs neither preflights nor `Access-Control-Allow-*` checks. Cross-origin requests still use the session's normal domain-based cookie jar; browser `credentials` modes are not implemented. Fetch currently accepts string URLs, plain-object or `Headers` headers, and string-field `FormData` serialized as `multipart/form-data`. Responses expose a `Headers` snapshot while hiding `Set-Cookie`; `Request` inputs and redirects are not implemented yet. `AbortController` can cancel a queued fetch before Python begins its HTTP request, but cannot interrupt an already running blocking request.
+- `XMLHttpRequest` supports asynchronous text requests only: `open()`, `setRequestHeader()`, `send()`, `abort()`, response-header getters, ready states, and the `onreadystatechange`, `onload`, `onerror`, and `onabort` properties. It uses the same URL validation and `OriginPolicy` as `fetch()`. Synchronous XHR, `addEventListener()`, upload progress, binary/document response types, timeouts, credentials modes, and interrupting an already running request are unsupported.
+- ES modules execute natively in Deno (V8) through a per-navigation local loopback `ModuleProxyServer` (`127.0.0.1:<port>`). Same-origin and explicitly allowed cross-origin modules are fetched via Python's `NetworkSession` (`curl_cffi`) with `OriginPolicy` checks and without following redirects; modules importing explicit absolute third-party URLs directly inside source files remain restricted by Deno's `--allow-import` boundary.
+- Event listeners run synchronously when JavaScript or `Element` triggers an event. `Element.click()`, `type()`, and `dispatch_event()` automatically drain queued fetches, Promise jobs, and zero-delay timers. Supported scripts inserted during that work are then discovered and executed. Call `page.run_event_loop(timeout)` only for timers scheduled in the future; queued `location.href`, `location.assign()`, and `location.replace()` navigations are followed automatically once the current page operation finishes. `Element.click()` follows a normal `<a href>` or supported GET form unless an event handler cancels it. Form POST, files, validation, complex controls, download links, and links targeting another context remain unsupported.
 
 ## ⚡ Quick Start
 
@@ -76,7 +74,7 @@ with PhantomClient(
 
 ## 📦 Installation
 
-PhantomCurl has not been published to PyPI yet. Install the current version from the repository:
+PhantomCurl has not been published to PyPI yet. Install the current version from the repository (`deno-bin` bundles the Deno binary automatically):
 
 ```bash
 pip install "git+https://github.com/Vislyy/phantom-curl.git"
@@ -85,9 +83,9 @@ pip install "git+https://github.com/Vislyy/phantom-curl.git"
 ## 🏗️ Architecture
 
 PhantomCurl currently consists of three implemented layers:
-1. **Network Layer:** A wrapper over `curl_cffi` to execute requests with the required TLS fingerprint.
-2. **Environment Layer:** QuickJS + Linkedom sandbox that creates an isolated virtual DOM for each page navigation.
-3. **Page Layer:** Fetches HTML, scripts, modules, and page fetches through the shared network session, then exposes DOM elements to Python. Page fetches and static modules are same-origin by default and can share an explicit `OriginPolicy` allowlist.
+1. **Network Layer:** A wrapper over `curl_cffi` to execute requests with the required TLS fingerprint and shared cookie/storage state.
+2. **Environment Layer:** A sandboxed **Deno** subprocess + **Linkedom** DOM paired with modular TypeScript bridges (`phantom_curl/engine/deno_runtime/`) accessed over newline-delimited JSON-RPC (`eval`, `initDOM`, `call`).
+3. **Page & Bridge Layer:** Orchestrates HTML loading, classic scripts, native V8 ES modules (via `ModuleProxyServer`), `fetch()`/`XHR`, cookies, storage, timers, and DOM `Element` proxies through the shared network session.
 
 Read more in the [architecture documentation](docs/architecture.md).
 

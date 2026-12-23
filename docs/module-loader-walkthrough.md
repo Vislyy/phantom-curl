@@ -1,6 +1,13 @@
 # ModuleLoader: повний розбір static ESM у PhantomCurl
 
-> Цей документ описує **фактичний поточний**
+> [!NOTE]
+> **Історичний документ (епоха QuickJS).** Цей розбір описує попередній regex-based
+> `phantom_curl.bridge.module_loader.ModuleLoader`, створений для QuickJS.
+> Починаючи з міграції на Deno, PhantomCurl використовує **нативний V8 ESM** через
+> локальний `ModuleProxyServer` у `phantom_curl/bridge/module_server.py` — актуальний
+> опис дивись у [architecture.md](architecture.md).
+
+> Цей документ описує **історичний**
 > `phantom_curl.bridge.module_loader.ModuleLoader`.
 >
 > PhantomCurl не є Chromium і не заявляє повну сумісність ESM. Це легкий

@@ -26,6 +26,7 @@ Before pushing, run:
 python -m pytest -p no:cacheprovider
 ruff check .
 mypy phantom_curl
+python -c "import deno, subprocess, sys; files=['runtime.ts','ipc.ts','dom.ts','elements.ts','storage.ts','timers.ts','network.ts','navigation.ts']; paths=[f'phantom_curl/engine/deno_runtime/{f}' for f in files]; sys.exit(subprocess.call([deno.find_deno_bin(), 'check', '--config', 'phantom_curl/engine/deno_runtime/deno.json', *paths]))"
 git diff --check
 ```
 
