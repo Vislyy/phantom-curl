@@ -75,7 +75,7 @@ class DenoContext:
             deno_bin = deno.find_deno_bin()
         except Exception as e:
             raise EngineInitError(
-                "Deno binary could not be located. Ensure `deno-bin` is installed."
+                "Deno binary could not be located. Ensure the `deno` package is installed."
             ) from e
 
         memory_mb = max(16, math.ceil(memory_limit / (1024 * 1024)))
