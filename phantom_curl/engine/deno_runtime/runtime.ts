@@ -5,9 +5,35 @@
  * `handleRequest`, and writes newline-delimited JSON responses to stdout.
  */
 
-// @ts-ignore
-import { TextLineStream } from "@std/streams/text-line-stream";
 import { handleRequest } from "./ipc.ts";
+
+async function* readLines(readable: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const reader = readable.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      buffer += decoder.decode(value, { stream: true });
+      let newlineIndex = buffer.indexOf("\n");
+      while (newlineIndex !== -1) {
+        const line = buffer.slice(0, newlineIndex).replace(/\r$/, "");
+        buffer = buffer.slice(newlineIndex + 1);
+        yield line;
+        newlineIndex = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.length > 0) {
+      yield buffer.replace(/\r$/, "");
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
 
 async function writeAll(
   writer: { write(p: Uint8Array): Promise<number> },
@@ -47,11 +73,8 @@ async function main(): Promise<void> {
   console.error("[Deno Runtime] Starting...");
 
   const encoder = new TextEncoder();
-  const lineStream = stdinReadable
-    .pipeThrough(new TextDecoderStream())
-    .pipeThrough(new TextLineStream());
 
-  for await (const line of lineStream) {
+  for await (const line of readLines(stdinReadable)) {
     if (!line.trim()) {
       continue;
     }
