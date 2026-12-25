@@ -86,9 +86,26 @@ function initPageBridges(options: PageInitOptions = {}): void {
   installSessionStorage(options.sessionStorageEntries ?? []);
 }
 
+function pollPageState(): Record<string, unknown> {
+  const docLoaded = hasDocument();
+  return {
+    localStorageOps: takeLocalStorageOperations(),
+    sessionStorageOps: takeSessionStorageOperations(),
+    cookieWrites: takeCookieWrites(),
+    fetches: takeFetches(),
+    xhrs: takeXhrs(),
+    dueTimers: takeDueTimers(),
+    nextTimerDelay: nextTimerDelay(),
+    navigations: takePendingNavigations(),
+    hasDocument: docLoaded,
+    scripts: docLoaded ? getDocumentScripts() : [],
+  };
+}
+
 const rpcHandlers: Record<string, RpcHandler> = {
-  // Batch page setup (optional single-roundtrip helper)
+  // Batch page setup & runtime polling (single-roundtrip helpers)
   "page.init": (options) => initPageBridges((options ?? {}) as PageInitOptions),
+  "page.pollState": () => pollPageState(),
 
   // Native V8 ES Modules
   "module.import": async (url) => {

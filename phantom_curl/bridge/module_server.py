@@ -88,7 +88,7 @@ class ModuleProxyServer:
         self.port = self._server.server_address[1]
         self.host = f"127.0.0.1:{self.port}"
         self._base_url = f"http://{self.host}"
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self._thread.start()
 
         self.last_error: Optional[PhantomError] = None
