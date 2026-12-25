@@ -98,6 +98,8 @@ class Page:
 
         self._session_storage: dict[str, dict[str, str]] = {}
 
+        self._pending_navigations: list = []
+
         self.response: Optional[Response] = None
         self.script_errors: list[Exception] = []
 
@@ -202,6 +204,7 @@ class Page:
             navigator_languages=self._stealth_config.languages,
         )
         self._executed_scripts_ids = set()
+        self._pending_navigations = []
 
 
     def _install_fetch_bridge(self) -> None:
@@ -214,7 +217,6 @@ class Page:
             self.url,
             self._origin_policy,
         )
-        self._context.call("network.installFetch")
 
     def _install_xhr_bridge(self) -> None:
         """Expose the supported asynchronous XMLHttpRequest subset to page scripts."""
@@ -248,15 +250,15 @@ class Page:
         self._drain_runtime()
         self._execute_pending_scripts()
 
-    def _install_cookie_bridge(self) -> None:
+    def _install_cookie_bridge(self) -> str:
         """Expose the page-visible portion of the session cookie jar to JavaScript."""
         if self.url is None:
-            return
+            return ""
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
-        self._context.call("cookies.install", cookie_string)
+        return cookie_string
 
-    def _install_local_storage_bridge(self) -> None:
+    def _install_local_storage_bridge(self) -> list:
         """Install the page localStorage facade from the session's origin state."""
         local_storage = self._session.local_storage_for(self.origin)
         local_storage_entries = [
@@ -264,9 +266,9 @@ class Page:
             for name, value in local_storage.items()
         ]
 
-        self._context.call("storage.installLocal", local_storage_entries)
+        return local_storage_entries
 
-    def _install_session_storage_bridge(self) -> None:
+    def _install_session_storage_bridge(self) -> list:
         """Install the page sessionStorage facade from the..."""
         session_storage = self._session_storage.setdefault(self.origin, {})
         session_storage_entries = [
@@ -274,18 +276,15 @@ class Page:
             for name, value in session_storage.items()
         ]
 
-        self._context.call("storage.installSession", session_storage_entries)
+        return session_storage_entries
 
     def _install_timer_bridge(self) -> None:
         """Install the page-local timer APIs before page scripts run."""
-        self._timer_bridge = TimerBridge(self._context)
+        self._timer_bridge = TimerBridge(self._context, install=False)
 
-    def _flush_cookie_writes(self) -> None:
-        """Persist queued document.cookie writes and refresh the JS-visible value."""
+    def _apply_cookie_writes(self, writes: list[Any]) -> None:
         if self.url is None:
             return
-
-        writes = self._context.call("cookies.takeWrites")
         for cookie_string in writes:
             if not isinstance(cookie_string, str):
                 raise InterceptorError("cookie bridge received invalid cookie data")
@@ -294,55 +293,36 @@ class Page:
         cookie_string = self._session.cookies.document_cookie_string(self.url)
         self._context.call("cookies.replace", cookie_string)
 
-    def _flush_fetch_requests(self) -> bool:
+    def _process_fetches(self, pending) -> bool:
         """Send queued fetch requests and report whether the queue contained work."""
-        if self._fetch_interceptor is None:
+        if self._fetch_interceptor is None or not pending:
             return False
 
-        processed_request = False
-        while True:
-            self._context.execute_pending_jobs()
-            self._flush_cookie_writes()
-            pending = self._context.call("network.takeFetches")
-            if not pending:
-                return processed_request
+        for request in pending:
+            if not isinstance(request, dict) or not isinstance(request.get("id"), int):
+                raise InterceptorError("fetch bridge received invalid queued request data")
 
-            for request in pending:
-                if not isinstance(request, dict) or not isinstance(request.get("id"), int):
-                    raise InterceptorError("fetch bridge received invalid queued request data")
+            result = self._fetch_interceptor.handle(request)
+            self._sync_document_cookie()
+            self._context.call("network.completeFetch", request["id"], result)
+        return True
 
-                processed_request = True
-                result = self._fetch_interceptor.handle(request)
-                self._flush_cookie_writes()
-                self._context.call("network.completeFetch", request["id"], result)
-
-    def _flush_xhr_requests(self) -> bool:
+    def _process_xhrs(self, pending: list) -> bool:
         """Send queued XMLHttpRequests and report whether the queue contained work."""
-        if self._fetch_interceptor is None:
+        if self._fetch_interceptor is None or not pending:
             return False
+ 
+        for request in pending:
+            if not isinstance(request, dict) or not isinstance(request.get("id"), int):
+                raise InterceptorError("XMLHttpRequest bridge received invalid queued request data")
 
-        processed_request = False
-        while True:
-            self._context.execute_pending_jobs()
-            self._flush_cookie_writes()
-            pending = self._context.call("network.takeXhrs")
-            if not pending:
-                return processed_request
+            result = self._fetch_interceptor.handle(request)
+            self._sync_document_cookie()
+            self._context.call("network.completeXhr", request["id"], result)
+        return True
 
-            for request in pending:
-                if not isinstance(request, dict) or not isinstance(request.get("id"), int):
-                    raise InterceptorError("XMLHttpRequest bridge received invalid queued request data")
-
-                processed_request = True
-                result = self._fetch_interceptor.handle(request)
-                self._flush_cookie_writes()
-                self._context.call("network.completeXhr", request["id"], result)
-
-    def _flush_local_storage_operations(self) -> None:
+    def _apply_local_storage_operations(self, operations: list) -> None:
         """Persist localStorage mutations queued by the current JS context."""
-        raw_operations = self._context.call("storage.takeLocalOps")
-        operations = raw_operations
-
         for operation in operations:
             if not isinstance(operation, dict):
                 raise InterceptorError("localStorage bridge received invalid operation data")
@@ -362,11 +342,8 @@ class Page:
             else:
                 raise InterceptorError("localStorage bridge received invalid operation data")
 
-    def _flush_session_storage_operations(self) -> None:
+    def _apply_session_storage_operations(self, operations: list) -> None:
         """Persist sessionStorage mutations queued by the current JS context"""
-        raw_operations = self._context.call("storage.takeSessionOps")
-        operations = raw_operations
-
         session_storage = self._session_storage.setdefault(self.origin, {})
 
         for operation in operations:
@@ -388,11 +365,20 @@ class Page:
             else:
                 raise InterceptorError("sessionStorage bridge received invalid operation data")
 
+    def _sync_document_cookie(self) -> None:
+        if self.url is None:
+            return
+        
+        cookie_string = self._session.cookies.document_cookie_string(self.url)
+        self._context.call("cookies.replace", cookie_string)
+
     def _take_pending_navigations(self) -> Optional[str]:
         if self.url is None or self._context_instance is None:
             return None
 
-        pending_navigations = self._context.call("navigation.takePending")
+        pending_navigations = self._pending_navigations
+        self._pending_navigations = []
+
         if not pending_navigations:
             return None
 
@@ -427,26 +413,35 @@ class Page:
         finally:
             self._automatic_navigation_depth -= 1
 
-    def _drain_runtime(self, timeout: float = 0.0) -> None:
+    def _drain_runtime(self, timeout: float = 0.0) -> list[dict[str, str]]:
         """Run microtasks, queued fetches and timers due within ``timeout`` seconds."""
         deadline = time.monotonic() + timeout
         while True:
-            self._flush_local_storage_operations()
-            self._flush_session_storage_operations()
-            processed_network_request = self._flush_fetch_requests()
-            processed_network_request = self._flush_xhr_requests() or processed_network_request
-            self._flush_local_storage_operations()
-            self._flush_session_storage_operations()
-            if processed_network_request:
+            state = self._context.call("page.pollState")
+            if state["localStorageOps"]:
+                self._apply_local_storage_operations(state["localStorageOps"])
+            if state["sessionStorageOps"]:
+                self._apply_session_storage_operations(state["sessionStorageOps"])
+            if state["navigations"]:
+                self._pending_navigations.extend(state["navigations"])
+            if state["cookieWrites"]:
+                self._apply_cookie_writes(state["cookieWrites"])
+
+            processed_network = self._process_fetches(state["fetches"])
+            processed_network = self._process_xhrs(state["xhrs"]) or processed_network
+            if processed_network:
                 continue
 
-            if self._timer_bridge is None or not self._timer_bridge.run_due_timers():
-                if self._timer_bridge is None:
-                    return
-                delay = self._timer_bridge.milliseconds_until_next_timer()
-                if delay is None or time.monotonic() + delay / 1000 > deadline:
-                    return
-                time.sleep(delay / 1000)
+            if state["dueTimers"]:
+                for timer_id in state["dueTimers"]:
+                    self._context.call("timers.run", int(timer_id))
+                continue
+
+            delay = state["nextTimerDelay"]
+
+            if delay is None or time.monotonic() + float(delay) / 1000 > deadline:
+                return state["scripts"] if state["hasDocument"] else []
+            time.sleep(float(delay) / 1000)
 
     def _install_module_loader(self) -> None:
         """Create the page-local module loader before page scripts execute."""
@@ -458,16 +453,19 @@ class Page:
                 self._origin_policy,
             )
 
-    def _execute_pending_scripts(self) -> None:
-        if self._dom_builder_instance is None or not self._dom_builder_instance.has_document():
-            return
-
+    def _execute_pending_scripts(self, prefetched_scripts: Optional[list[dict[str, str]]] = None) -> None:
+        scripts = prefetched_scripts
         while True:
+            if scripts is None:
+                if self._dom_builder_instance is None or not self._dom_builder_instance.has_document():
+                    return
+                scripts = self._dom_builder.get_scripts()
+
             new_scripts = [
-                script
-                for script in self._dom_builder.get_scripts()
+                script for script in scripts
                 if script["node_id"] not in self._executed_scripts_ids
             ]
+            scripts = None
 
             if not new_scripts:
                 break
@@ -488,7 +486,6 @@ class Page:
             self._module_loader.execute_inline(entry["content"], entry["node_id"])
         else:
             self._module_loader.execute_external(entry["src"])
-        self._flush_cookie_writes()
         self._drain_runtime()
 
     def _execute_script(self, entry, url):
@@ -589,17 +586,22 @@ class Page:
         self._dom_builder.parse_html(response.text, url=self.url, referrer=self.referrer)
         self.origin = self._dom_builder.origin
 
-        self._install_cookie_bridge()
-        self._install_navigation_bridge()
-        self._install_history_bridge()
-        self._initialize_form_control_defaults()
-        self._install_document_lifecycle()
-        self._install_local_storage_bridge()
-        self._install_fetch_bridge()
-        self._install_xhr_bridge()
+        local_storage_entries = self._install_local_storage_bridge()
+        session_storage_entries = self._install_session_storage_bridge()
+        cookie_string = self._install_cookie_bridge()
+
+        self._context.call(
+            "page.init", 
+            {
+                "cookieString": cookie_string,
+                "localStorageEntries": local_storage_entries,
+                "sessionStorageEntries": session_storage_entries,
+            },
+        )
+
         self._install_timer_bridge()
         self._install_module_loader()
-        self._install_session_storage_bridge()
+        self._install_fetch_bridge()
 
         self._generation += 1
 

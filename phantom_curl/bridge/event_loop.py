@@ -10,9 +10,10 @@ from phantom_curl.engine.deno_context import DenoContext
 class TimerBridge:
     """Install JavaScript timer APIs and expose due callbacks to ``Page``."""
 
-    def __init__(self, context: DenoContext) -> None:
+    def __init__(self, context: DenoContext, install: bool = True) -> None:
         self._context = context
-        self._context.call("timers.install")
+        if install:
+            self._context.call("timers.install")
 
     def run_due_timers(self) -> bool:
         """Run every timer due at the current instant and report whether any ran."""
