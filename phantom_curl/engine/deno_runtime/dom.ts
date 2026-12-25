@@ -81,6 +81,7 @@ const DEFAULT_USER_AGENT =
   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
+  "location",
   "navigator",
   "localStorage",
   "sessionStorage",
@@ -212,7 +213,6 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
 
   phantomGlobal.document = document;
   phantomGlobal.window = windowProxy;
-  phantomGlobal.location = windowProxy.location;
 
   elementRegistry = Object.create(null);
   idCounter = 0;
@@ -244,28 +244,28 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   phantomGlobal.Image = ImageConstructor as unknown as PhantomGlobal["Image"];
 
   const parsedHref = new URL(url);
-  if (!phantomGlobal.location || !windowProxy.location) {
-    const locationObj = {
-      href: url,
-      origin: parsedHref.origin,
-      protocol: parsedHref.protocol,
-      host: parsedHref.host,
-      hostname: parsedHref.hostname,
-      port: parsedHref.port,
-      pathname: parsedHref.pathname,
-      search: parsedHref.search,
-      hash: parsedHref.hash,
-      toString(): string {
-        return this.href;
-      },
-    };
+  const locationObj = {
+    href: url,
+    origin: parsedHref.origin,
+    protocol: parsedHref.protocol,
+    host: parsedHref.host,
+    hostname: parsedHref.hostname,
+    port: parsedHref.port,
+    pathname: parsedHref.pathname,
+    search: parsedHref.search,
+    hash: parsedHref.hash,
+    toString(): string {
+      return String(this.href);
+    },
+  };
 
-    phantomGlobal.location = locationObj;
-    document.location = locationObj;
-    if (!windowProxy.location) {
-      windowProxy.location = locationObj;
-    }
-  }
+  Object.defineProperty(globalThis, "location", {
+    value: locationObj,
+    writable: true,
+    configurable: true,
+    enumerable: true,
+  });
+  document.location = locationObj;
 }
 
 export function getDocumentScripts(): ScriptEntry[] {

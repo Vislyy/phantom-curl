@@ -190,15 +190,41 @@ class Page:
         return self.response is not None
         
     def _reset_runtime(self) -> None:
-        """Close any previous JS environment and create a fresh one."""
+        """Switch to a fresh V8 isolate, reusing the live Deno supervisor when possible."""
         if self._closed:
             raise JSRuntimeError("Cannot use a closed Page")
-        self._close_runtime()
-        if self.url is not None and self.url.startswith(("http://", "https://")):
-            self._module_proxy = ModuleProxyServer(self._session, self.url, self._origin_policy)
-        import_host = self._module_proxy.host if self._module_proxy is not None else None
-        context = DenoContext(import_host=import_host)
-        self._context_instance = context
+
+        has_http_url = self.url is not None and self.url.startswith(("http://", "https://"))
+        can_reuse = (
+            self._context_instance is not None
+            and self._context_instance.is_alive
+            and (not has_http_url or self._module_proxy is not None)
+        )
+
+        context: Optional[DenoContext] = None
+        if can_reuse:
+            assert self._context_instance is not None
+            try:
+                if has_http_url:
+                    assert self.url is not None and self._module_proxy is not None
+                    self._module_proxy.configure(self.url, self._origin_policy)
+                self._context_instance.reset()
+                context = self._context_instance
+                self._fetch_interceptor = None
+                self._module_loader = None
+                self._timer_bridge = None
+            except JSRuntimeError:
+                context = None
+
+        if context is None:
+            self._close_runtime()
+            if has_http_url:
+                assert self.url is not None
+                self._module_proxy = ModuleProxyServer(self._session, self.url, self._origin_policy)
+            import_host = self._module_proxy.host if self._module_proxy is not None else None
+            context = DenoContext(import_host=import_host, warm_standby=True)
+            self._context_instance = context
+
         self._dom_builder_instance = DOMBuilder(
             context,
             navigator_languages=self._stealth_config.languages,

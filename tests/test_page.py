@@ -1324,12 +1324,16 @@ def test_page_runtime_is_lazy_and_closed_with_client(http_server: str) -> None:
         first_context = page._context_instance
         assert first_context is not None
         assert first_context._process is not None
+        first_pid = first_context._process.pid
+        page.eval("globalThis.leakedFromFirst = 123; const sharedTopLevel = 1;")
 
         page.goto(f"{http_server}/cookies")
-        assert first_context._process is None
         second_context = page._context_instance
-        assert second_context is not None
+        assert second_context is first_context
         assert second_context._process is not None
+        assert second_context._process.pid == first_pid
+        assert page.eval("typeof globalThis.leakedFromFirst") == "undefined"
+        assert page.eval("const sharedTopLevel = 2; sharedTopLevel") == 2
 
     assert page._context_instance is None
     assert second_context._process is None
