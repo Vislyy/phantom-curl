@@ -1,8 +1,8 @@
 {
   "tasks": {
-    "dev": "deno run --no-prompt runtime.ts",
+    "dev": "deno run --no-prompt --allow-read=. runtime.ts",
     "test": "deno test --allow-all",
-    "check": "deno check runtime.ts ipc.ts dom.ts elements.ts storage.ts timers.ts network.ts navigation.ts"
+    "check": "deno check runtime.ts worker.ts ipc.ts dom.ts elements.ts storage.ts timers.ts network.ts navigation.ts"
   },
   "imports": {
     "linkedom": "npm:linkedom@0.18.5"

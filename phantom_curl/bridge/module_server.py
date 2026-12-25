@@ -93,6 +93,15 @@ class ModuleProxyServer:
 
         self.last_error: Optional[PhantomError] = None
 
+    def configure(self, page_url: str, origin_policy: OriginPolicy) -> None:
+        """Re-target this proxy server to a new page navigation without restarting it."""
+        self._page_url = page_url
+        self._page_origin = self.origin(page_url)
+        self._origin_policy = origin_policy
+        self._inline_modules.clear()
+        self.last_error = None
+        self.requested_urls = []
+
     @staticmethod
     def origin(url: str) -> str:
         parsed = urlsplit(url)

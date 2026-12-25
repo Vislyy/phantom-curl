@@ -213,3 +213,19 @@ def test_call_validates_method_and_reports_unknown_rpc():
         with pytest.raises(JSRuntimeError, match="Unknown RPC method"):
             ctx.call("nonexistent.method")
 
+
+def test_reset_swaps_to_clean_v8_worker_isolate():
+    """Test that reset() clears globalThis and lexical const/let state in one OS process."""
+    with DenoContext(warm_standby=True) as ctx:
+        assert ctx._process is not None
+        pid = ctx._process.pid
+        ctx.eval("globalThis.persisted = 'yes'; const isolatedConst = 1;")
+        assert ctx.eval("globalThis.persisted") == "yes"
+
+        ctx.reset()
+        assert ctx._process is not None
+        assert ctx._process.pid == pid
+        assert ctx.eval("typeof globalThis.persisted") == "undefined"
+        assert ctx.eval("const isolatedConst = 2; isolatedConst") == 2
+
+

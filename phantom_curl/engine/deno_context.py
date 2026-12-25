@@ -44,7 +44,8 @@ class DenoContext:
         self,
         time_limit: float = 5.0,
         memory_limit: int = 64 * 1024 * 1024,  # 64 MB
-        import_host: Optional[str] = None
+        import_host: Optional[str] = None,
+        warm_standby: bool = False,
     ) -> None:
         """
         Creates a new isolated Deno execution context.
@@ -54,6 +55,10 @@ class DenoContext:
                 allowed to run before the Deno subprocess is terminated.
             memory_limit: Maximum V8 old-space memory (in bytes) the runtime is
                 allowed to allocate.
+            import_host: Optional `host:port` allowlisted for `--allow-import`.
+            warm_standby: When True, keeps one pre-warmed standby Web Worker
+                ready inside the Deno supervisor so `reset()` swaps cleanly to
+                a fresh V8 isolate without spawning a new OS process.
         """
         if time_limit <= 0:
             raise ValueError("time_limit must be positive")
@@ -87,11 +92,14 @@ class DenoContext:
             self._CONFIG_PATH,
             "--lock",
             self._LOCK_PATH,
+            f"--allow-read={self._RUNTIME_DIR}",
             f"--v8-flags=--max-old-space-size={memory_mb}",
         ]
         if import_host is not None:
             command.append(f"--allow-import={import_host}")
         command.append(self._RUNTIME_PATH)
+        if warm_standby:
+            command.append("--prewarm")
 
         try:
             self._process = subprocess.Popen(
@@ -290,6 +298,20 @@ class DenoContext:
                 f"DOM initialization failed: {e.message}",
                 js_stack=e.js_stack,
             ) from e
+
+    @property
+    def is_alive(self) -> bool:
+        """Whether the underlying Deno supervisor subprocess is still running."""
+        return self._process is not None and self._process.poll() is None
+
+    def reset(self) -> None:
+        """Swap to a fresh V8 Worker isolate inside the existing Deno process."""
+        reset_timeout = max(self._time_limit, 10.0)
+        self._send_request(
+            {"type": "reset"},
+            timeout=reset_timeout,
+            operation="reset",
+        )
 
     def execute_pending_jobs(self) -> int:
         """

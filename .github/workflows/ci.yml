@@ -34,7 +34,7 @@ jobs:
 
       - name: Type-check Deno runtime
         run: |
-          python -c "import deno, subprocess, sys; sys.exit(subprocess.call([deno.find_deno_bin(), 'check', '--config', 'phantom_curl/engine/deno_runtime/deno.json', 'phantom_curl/engine/deno_runtime/runtime.ts', 'phantom_curl/engine/deno_runtime/ipc.ts', 'phantom_curl/engine/deno_runtime/dom.ts', 'phantom_curl/engine/deno_runtime/elements.ts', 'phantom_curl/engine/deno_runtime/storage.ts', 'phantom_curl/engine/deno_runtime/timers.ts', 'phantom_curl/engine/deno_runtime/network.ts', 'phantom_curl/engine/deno_runtime/navigation.ts']))"
+          python -c "import deno, subprocess, sys; sys.exit(subprocess.call([deno.find_deno_bin(), 'check', '--config', 'phantom_curl/engine/deno_runtime/deno.json', 'phantom_curl/engine/deno_runtime/runtime.ts', 'phantom_curl/engine/deno_runtime/worker.ts', 'phantom_curl/engine/deno_runtime/ipc.ts', 'phantom_curl/engine/deno_runtime/dom.ts', 'phantom_curl/engine/deno_runtime/elements.ts', 'phantom_curl/engine/deno_runtime/storage.ts', 'phantom_curl/engine/deno_runtime/timers.ts', 'phantom_curl/engine/deno_runtime/network.ts', 'phantom_curl/engine/deno_runtime/navigation.ts']))"
 
       - name: Run pytest
         run: pytest -q
