@@ -1,0 +1,677 @@
+/**
+ * Baseline Browser Web APIs for PhantomCurl Deno Runtime
+ *
+ * Provides commonly used browser globals that Linkedom/Deno either omit or
+ * keep scoped only on Linkedom's internal `window` object:
+ * - DOM constructors exposed on `globalThis` (`Node`, `Element`, `HTMLElement`,
+ *   `MutationObserver`, `DOMParser`, etc.)
+ * - `matchMedia()` with viewport & preference media-query evaluation
+ * - `getComputedStyle()` backed by inline styles + tag defaults
+ * - `IntersectionObserver` and `ResizeObserver` spec-shaped shims
+ * - `CSS.escape()` / `CSS.supports()`, `XMLSerializer`, `NodeFilter`
+ * - Viewport scrolling (`scrollTo`, `scrollBy`, `scroll`, `scrollX`/`scrollY`)
+ * - Safe non-blocking `getSelection()`, `alert()`, `confirm()`, `prompt()`,
+ *   and `Element.prototype.scrollIntoView()`
+ */
+
+interface StyleLike {
+  getPropertyValue?(name: string): string;
+  [key: string]: unknown;
+}
+
+interface ElementLike {
+  tagName?: string;
+  outerHTML?: string;
+  style?: StyleLike;
+  hasAttribute?(name: string): boolean;
+  toString?(): string;
+}
+
+interface MediaQueryListener {
+  (event: { matches: boolean; media: string }): void;
+}
+
+interface ScrollToOptions {
+  left?: number;
+  top?: number;
+  behavior?: string;
+}
+
+export type ConsoleLevel = "log" | "info" | "warn" | "error" | "debug";
+
+export interface ConsoleEntry {
+  level: ConsoleLevel;
+  text: string;
+}
+
+const MAX_CONSOLE_MESSAGES = 500;
+let consoleQueue: ConsoleEntry[] = [];
+let consoleCaptureInstalled = false;
+
+function formatConsoleArg(arg: unknown): string {
+  if (typeof arg === "string") {
+    return arg;
+  }
+  if (arg instanceof Error) {
+    return arg.message ? `${arg.name}: ${arg.message}` : arg.name;
+  }
+  if (arg !== null && typeof arg === "object") {
+    try {
+      return JSON.stringify(arg);
+    } catch {
+      return String(arg);
+    }
+  }
+  return String(arg);
+}
+
+export function installConsoleCapture(): (...args: unknown[]) => void {
+  const rawStderr = console.error.bind(console);
+  if (consoleCaptureInstalled) {
+    return rawStderr;
+  }
+  consoleCaptureInstalled = true;
+
+  const makeLogger = (level: ConsoleLevel) => (...args: unknown[]): void => {
+    rawStderr(...args);
+    if (consoleQueue.length >= MAX_CONSOLE_MESSAGES) {
+      consoleQueue.shift();
+    }
+    consoleQueue.push({
+      level,
+      text: args.map(formatConsoleArg).join(" "),
+    });
+  };
+
+  console.log = makeLogger("log");
+  console.info = makeLogger("info");
+  console.warn = makeLogger("warn");
+  console.error = makeLogger("error");
+  console.debug = makeLogger("debug");
+
+  return rawStderr;
+}
+
+export function takeConsoleMessages(): ConsoleEntry[] {
+  const entries = consoleQueue;
+  consoleQueue = [];
+  return entries;
+}
+
+export function clearConsoleMessages(): void {
+  consoleQueue = [];
+}
+
+let currentScrollX = 0;
+let currentScrollY = 0;
+
+const LINKEDOM_DOM_GLOBALS = [
+  "Node",
+  "Element",
+  "HTMLElement",
+  "HTMLDivElement",
+  "HTMLSpanElement",
+  "HTMLInputElement",
+  "HTMLTextAreaElement",
+  "HTMLSelectElement",
+  "HTMLOptionElement",
+  "HTMLButtonElement",
+  "HTMLFormElement",
+  "HTMLAnchorElement",
+  "HTMLImageElement",
+  "HTMLScriptElement",
+  "HTMLStyleElement",
+  "HTMLLinkElement",
+  "SVGElement",
+  "Document",
+  "DocumentFragment",
+  "Text",
+  "Comment",
+  "CharacterData",
+  "MutationObserver",
+  "DOMParser",
+] as const;
+
+const DEFAULT_DISPLAY_BY_TAG: Record<string, string> = {
+  HEAD: "none",
+  META: "none",
+  LINK: "none",
+  TITLE: "none",
+  STYLE: "none",
+  SCRIPT: "none",
+  TEMPLATE: "none",
+  NOSCRIPT: "none",
+  BASE: "none",
+  SPAN: "inline",
+  A: "inline",
+  STRONG: "inline",
+  EM: "inline",
+  B: "inline",
+  I: "inline",
+  U: "inline",
+  SMALL: "inline",
+  CODE: "inline",
+  LABEL: "inline",
+  ABBR: "inline",
+  CITE: "inline",
+  Q: "inline",
+  SUB: "inline",
+  SUP: "inline",
+  TIME: "inline",
+  MARK: "inline",
+  IMG: "inline-block",
+  INPUT: "inline-block",
+  BUTTON: "inline-block",
+  SELECT: "inline-block",
+  TEXTAREA: "inline-block",
+  SVG: "inline-block",
+  CANVAS: "inline-block",
+  VIDEO: "inline-block",
+  AUDIO: "inline-block",
+  TABLE: "table",
+  TR: "table-row",
+  TD: "table-cell",
+  TH: "table-cell",
+  TBODY: "table-row-group",
+  THEAD: "table-header-group",
+  TFOOT: "table-footer-group",
+  LI: "list-item",
+};
+
+const DEFAULT_COMPUTED_PROPS: Record<string, string> = {
+  visibility: "visible",
+  opacity: "1",
+  position: "static",
+  "box-sizing": "content-box",
+  "pointer-events": "auto",
+  overflow: "visible",
+  "z-index": "auto",
+};
+
+function toKebabCase(prop: string): string {
+  if (prop.startsWith("--")) {
+    return prop;
+  }
+  return prop.replace(/[A-Z]/g, (match) => `-${match.toLowerCase()}`);
+}
+
+function getViewportSize(): { width: number; height: number } {
+  const g = globalThis as Record<string, unknown>;
+  const width = typeof g.innerWidth === "number" ? g.innerWidth : 1920;
+  const height = typeof g.innerHeight === "number" ? g.innerHeight : 1080;
+  return { width, height };
+}
+
+function evaluateMediaFeature(feature: string): boolean {
+  const trimmed = feature.trim().toLowerCase();
+  if (!trimmed || trimmed === "all" || trimmed === "screen") {
+    return true;
+  }
+  if (trimmed === "print" || trimmed === "speech") {
+    return false;
+  }
+
+  const inner = trimmed.startsWith("(") && trimmed.endsWith(")")
+    ? trimmed.slice(1, -1).trim()
+    : trimmed;
+
+  const { width, height } = getViewportSize();
+
+  const pxMatch = inner.match(/^(min|max)-(width|height)\s*:\s*([0-9.]+)\s*(px|em|rem)?$/);
+  if (pxMatch) {
+    const bound = pxMatch[1];
+    const axis = pxMatch[2];
+    const rawValue = Number(pxMatch[3]);
+    const unit = pxMatch[4] ?? "px";
+    const valuePx = unit === "em" || unit === "rem" ? rawValue * 16 : rawValue;
+    const actual = axis === "width" ? width : height;
+    return bound === "min" ? actual >= valuePx : actual <= valuePx;
+  }
+
+  const colonIdx = inner.indexOf(":");
+  if (colonIdx !== -1) {
+    const name = inner.slice(0, colonIdx).trim();
+    const value = inner.slice(colonIdx + 1).trim();
+    switch (name) {
+      case "prefers-color-scheme":
+        return value === "light";
+      case "prefers-reduced-motion":
+        return value === "no-preference";
+      case "pointer":
+      case "any-pointer":
+        return value === "fine";
+      case "hover":
+      case "any-hover":
+        return value === "hover";
+      case "orientation":
+        return value === (width >= height ? "landscape" : "portrait");
+      case "display-mode":
+        return value === "browser";
+      default:
+        return false;
+    }
+  }
+
+  if (inner === "color" || inner === "hover" || inner === "any-hover") {
+    return true;
+  }
+  return false;
+}
+
+function evaluateMediaQuery(query: string): boolean {
+  const normalized = String(query ?? "").trim();
+  if (!normalized) {
+    return true;
+  }
+
+  // Comma-separated media query list acts as logical OR.
+  return normalized.split(",").some((branch) => {
+    let part = branch.trim();
+    if (!part) {
+      return false;
+    }
+
+    let negated = false;
+    if (/^not\s+/i.test(part)) {
+      negated = true;
+      part = part.replace(/^not\s+/i, "").trim();
+    } else if (/^only\s+/i.test(part)) {
+      part = part.replace(/^only\s+/i, "").trim();
+    }
+
+    const terms = part.split(/\s+and\s+/i);
+    const matched = terms.every((term) => evaluateMediaFeature(term));
+    return negated ? !matched : matched;
+  });
+}
+
+function createMatchMedia(query: string): Record<string, unknown> {
+  const media = String(query);
+  const matches = evaluateMediaQuery(media);
+  const listeners = new Set<MediaQueryListener>();
+
+  const mql: Record<string, unknown> = {
+    media,
+    matches,
+    onchange: null as MediaQueryListener | null,
+    addEventListener(type: string, listener: unknown): void {
+      if (type === "change" && typeof listener === "function") {
+        listeners.add(listener as MediaQueryListener);
+      }
+    },
+    removeEventListener(type: string, listener: unknown): void {
+      if (type === "change" && typeof listener === "function") {
+        listeners.delete(listener as MediaQueryListener);
+      }
+    },
+    addListener(listener: unknown): void {
+      if (typeof listener === "function") {
+        listeners.add(listener as MediaQueryListener);
+      }
+    },
+    removeListener(listener: unknown): void {
+      if (typeof listener === "function") {
+        listeners.delete(listener as MediaQueryListener);
+      }
+    },
+    dispatchEvent(): boolean {
+      return true;
+    },
+  };
+
+  return mql;
+}
+
+function createComputedStyle(element: unknown): Record<string, unknown> {
+  const el = element && typeof element === "object" ? (element as ElementLike) : null;
+  const inlineStyle = el?.style;
+  const tagName = typeof el?.tagName === "string" ? el.tagName.toUpperCase() : "";
+
+  const getPropertyValue = (rawProp: string): string => {
+    const prop = toKebabCase(String(rawProp ?? "").trim());
+    if (!prop) {
+      return "";
+    }
+
+    if (inlineStyle) {
+      if (typeof inlineStyle.getPropertyValue === "function") {
+        const inlineVal = inlineStyle.getPropertyValue(prop);
+        if (typeof inlineVal === "string" && inlineVal !== "") {
+          return inlineVal;
+        }
+      }
+      const direct = inlineStyle[prop];
+      if (typeof direct === "string" && direct !== "") {
+        return direct;
+      }
+    }
+
+    if (prop === "display") {
+      if (typeof el?.hasAttribute === "function" && el.hasAttribute("hidden")) {
+        return "none";
+      }
+      if (!tagName) {
+        return "";
+      }
+      return DEFAULT_DISPLAY_BY_TAG[tagName] ?? "block";
+    }
+
+    return DEFAULT_COMPUTED_PROPS[prop] ?? "";
+  };
+
+  const base: Record<string, unknown> = {
+    getPropertyValue,
+    getPropertyPriority: () => "",
+    setProperty: () => {
+      throw new DOMException("These styles are computed, and therefore read-only.", "NoModificationAllowedError");
+    },
+    removeProperty: () => {
+      throw new DOMException("These styles are computed, and therefore read-only.", "NoModificationAllowedError");
+    },
+    item: () => "",
+    length: 0,
+    cssText: "",
+  };
+
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      if (typeof prop === "symbol" || prop in target) {
+        return Reflect.get(target, prop, receiver);
+      }
+      return getPropertyValue(prop);
+    },
+  });
+}
+
+class PhantomIntersectionObserver {
+  readonly root: unknown;
+  readonly rootMargin: string;
+  readonly thresholds: readonly number[];
+  private readonly _callback: unknown;
+  private readonly _targets = new Set<unknown>();
+
+  constructor(
+    callback: unknown,
+    options?: { root?: unknown; rootMargin?: string; threshold?: number | number[] },
+  ) {
+    if (typeof callback !== "function") {
+      throw new TypeError("IntersectionObserver callback must be a function");
+    }
+    this._callback = callback;
+    this.root = options?.root ?? null;
+    this.rootMargin = options?.rootMargin ?? "0px 0px 0px 0px";
+    const threshold = options?.threshold ?? 0;
+    this.thresholds = Object.freeze(Array.isArray(threshold) ? [...threshold] : [threshold]);
+  }
+
+  observe(target: unknown): void {
+    if (target) {
+      this._targets.add(target);
+    }
+  }
+
+  unobserve(target: unknown): void {
+    this._targets.delete(target);
+  }
+
+  disconnect(): void {
+    this._targets.clear();
+  }
+
+  takeRecords(): unknown[] {
+    return [];
+  }
+}
+
+class PhantomResizeObserver {
+  private readonly _callback: unknown;
+  private readonly _targets = new Set<unknown>();
+
+  constructor(callback: unknown) {
+    if (typeof callback !== "function") {
+      throw new TypeError("ResizeObserver callback must be a function");
+    }
+    this._callback = callback;
+  }
+
+  observe(target: unknown): void {
+    if (target) {
+      this._targets.add(target);
+    }
+  }
+
+  unobserve(target: unknown): void {
+    this._targets.delete(target);
+  }
+
+  disconnect(): void {
+    this._targets.clear();
+  }
+}
+
+class PhantomXMLSerializer {
+  serializeToString(node: unknown): string {
+    if (!node || typeof node !== "object") {
+      return "";
+    }
+    const candidate = node as ElementLike & { documentElement?: ElementLike };
+    if (typeof candidate.outerHTML === "string") {
+      return candidate.outerHTML;
+    }
+    if (candidate.documentElement && typeof candidate.documentElement.outerHTML === "string") {
+      return candidate.documentElement.outerHTML;
+    }
+    return typeof candidate.toString === "function" ? candidate.toString() : "";
+  }
+}
+
+/**
+ * CSSOM `CSS.escape()` per https://drafts.csswg.org/cssom/#serialize-an-identifier
+ */
+function cssEscape(value: unknown): string {
+  const str = String(value);
+  const length = str.length;
+  let result = "";
+  const firstCodeUnit = length > 0 ? str.charCodeAt(0) : -1;
+
+  for (let i = 0; i < length; i++) {
+    const codeUnit = str.charCodeAt(i);
+    if (codeUnit === 0x0000) {
+      result += "\uFFFD";
+      continue;
+    }
+    if (
+      (codeUnit >= 0x0001 && codeUnit <= 0x001f) ||
+      codeUnit === 0x007f ||
+      (i === 0 && codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (i === 1 && codeUnit >= 0x0030 && codeUnit <= 0x0039 && firstCodeUnit === 0x002d)
+    ) {
+      result += `\\${codeUnit.toString(16)} `;
+      continue;
+    }
+    if (i === 0 && length === 1 && codeUnit === 0x002d) {
+      result += `\\${str.charAt(i)}`;
+      continue;
+    }
+    if (
+      codeUnit >= 0x0080 ||
+      codeUnit === 0x002d ||
+      codeUnit === 0x005f ||
+      (codeUnit >= 0x0030 && codeUnit <= 0x0039) ||
+      (codeUnit >= 0x0041 && codeUnit <= 0x005a) ||
+      (codeUnit >= 0x0061 && codeUnit <= 0x007a)
+    ) {
+      result += str.charAt(i);
+      continue;
+    }
+    result += `\\${str.charAt(i)}`;
+  }
+
+  return result;
+}
+
+const CSS_API = {
+  escape: cssEscape,
+  supports(propertyOrCondition: unknown, value?: unknown): boolean {
+    const first = String(propertyOrCondition ?? "").trim();
+    if (!first) {
+      return false;
+    }
+    if (value !== undefined) {
+      return String(value).trim().length > 0;
+    }
+    return first.includes(":");
+  },
+};
+
+const NODE_FILTER = Object.freeze({
+  FILTER_ACCEPT: 1,
+  FILTER_REJECT: 2,
+  FILTER_SKIP: 3,
+  SHOW_ALL: 0xffffffff,
+  SHOW_ELEMENT: 0x1,
+  SHOW_ATTRIBUTE: 0x2,
+  SHOW_TEXT: 0x4,
+  SHOW_CDATA_SECTION: 0x8,
+  SHOW_ENTITY_REFERENCE: 0x10,
+  SHOW_ENTITY: 0x20,
+  SHOW_PROCESSING_INSTRUCTION: 0x40,
+  SHOW_COMMENT: 0x80,
+  SHOW_DOCUMENT: 0x100,
+  SHOW_DOCUMENT_TYPE: 0x200,
+  SHOW_DOCUMENT_FRAGMENT: 0x400,
+  SHOW_NOTATION: 0x800,
+});
+
+function parseScrollArgs(
+  xOrOptions?: number | ScrollToOptions,
+  y?: number,
+): { x: number; y: number } {
+  if (xOrOptions !== null && typeof xOrOptions === "object") {
+    const left = typeof xOrOptions.left === "number" && Number.isFinite(xOrOptions.left)
+      ? xOrOptions.left
+      : currentScrollX;
+    const top = typeof xOrOptions.top === "number" && Number.isFinite(xOrOptions.top)
+      ? xOrOptions.top
+      : currentScrollY;
+    return { x: left, y: top };
+  }
+  const nextX = typeof xOrOptions === "number" && Number.isFinite(xOrOptions) ? xOrOptions : 0;
+  const nextY = typeof y === "number" && Number.isFinite(y) ? y : 0;
+  return { x: nextX, y: nextY };
+}
+
+function scrollToImpl(xOrOptions?: number | ScrollToOptions, y?: number): void {
+  const coords = parseScrollArgs(xOrOptions, y);
+  currentScrollX = Math.max(0, coords.x);
+  currentScrollY = Math.max(0, coords.y);
+}
+
+function scrollByImpl(xOrOptions?: number | ScrollToOptions, y?: number): void {
+  if (xOrOptions !== null && typeof xOrOptions === "object") {
+    const dx = typeof xOrOptions.left === "number" && Number.isFinite(xOrOptions.left)
+      ? xOrOptions.left
+      : 0;
+    const dy = typeof xOrOptions.top === "number" && Number.isFinite(xOrOptions.top)
+      ? xOrOptions.top
+      : 0;
+    currentScrollX = Math.max(0, currentScrollX + dx);
+    currentScrollY = Math.max(0, currentScrollY + dy);
+    return;
+  }
+  const dx = typeof xOrOptions === "number" && Number.isFinite(xOrOptions) ? xOrOptions : 0;
+  const dy = typeof y === "number" && Number.isFinite(y) ? y : 0;
+  currentScrollX = Math.max(0, currentScrollX + dx);
+  currentScrollY = Math.max(0, currentScrollY + dy);
+}
+
+function getSelectionImpl(): Record<string, unknown> {
+  return {
+    anchorNode: null,
+    anchorOffset: 0,
+    focusNode: null,
+    focusOffset: 0,
+    isCollapsed: true,
+    rangeCount: 0,
+    type: "None",
+    toString: () => "",
+    removeAllRanges: () => {},
+    addRange: () => {},
+    collapse: () => {},
+    selectAllChildren: () => {},
+    getRangeAt: () => {
+      throw new DOMException("The index provided (0) is greater than the maximum bound (0).", "IndexSizeError");
+    },
+  };
+}
+
+export function resetScrollPosition(): void {
+  currentScrollX = 0;
+  currentScrollY = 0;
+}
+
+export function installBrowserApis(): void {
+  const g = globalThis as Record<string, unknown>;
+
+  g.matchMedia = createMatchMedia;
+  g.getComputedStyle = createComputedStyle;
+  g.IntersectionObserver = PhantomIntersectionObserver;
+  g.ResizeObserver = PhantomResizeObserver;
+  g.XMLSerializer = PhantomXMLSerializer;
+  g.CSS = CSS_API;
+  g.NodeFilter = NODE_FILTER;
+  g.scrollTo = scrollToImpl;
+  g.scroll = scrollToImpl;
+  g.scrollBy = scrollByImpl;
+  g.getSelection = getSelectionImpl;
+  g.alert = () => {};
+  g.confirm = () => false;
+  g.prompt = () => null;
+
+  if (typeof g.requestAnimationFrame !== "function") {
+    g.requestAnimationFrame = (callback: unknown): number => {
+      if (typeof callback !== "function") {
+        throw new TypeError("requestAnimationFrame requires a function callback");
+      }
+      const cb = callback as (timestamp: number) => void;
+      const setTimeoutFn = g.setTimeout as (fn: () => void, ms: number) => number;
+      return setTimeoutFn(
+        () => cb(typeof performance !== "undefined" ? performance.now() : Date.now()),
+        16,
+      );
+    };
+    g.cancelAnimationFrame = (id: unknown): void => {
+      const clearTimeoutFn = g.clearTimeout as (timerId: unknown) => void;
+      clearTimeoutFn(id);
+    };
+  }
+
+  const defineScrollGetter = (name: string, getter: () => number): void => {
+    Object.defineProperty(globalThis, name, {
+      get: getter,
+      configurable: true,
+      enumerable: true,
+    });
+  };
+
+  defineScrollGetter("scrollX", () => currentScrollX);
+  defineScrollGetter("pageXOffset", () => currentScrollX);
+  defineScrollGetter("scrollY", () => currentScrollY);
+  defineScrollGetter("pageYOffset", () => currentScrollY);
+}
+
+export function installDomGlobals(rawWindow: Record<string, unknown>): void {
+  const g = globalThis as Record<string, unknown>;
+
+  for (const name of LINKEDOM_DOM_GLOBALS) {
+    const value = rawWindow[name];
+    if (value !== undefined) {
+      g[name] = value;
+    }
+  }
+
+  const elementCtor = rawWindow.Element as { prototype?: Record<string, unknown> } | undefined;
+  if (elementCtor?.prototype && typeof elementCtor.prototype.scrollIntoView !== "function") {
+    elementCtor.prototype.scrollIntoView = function (): void {};
+  }
+}

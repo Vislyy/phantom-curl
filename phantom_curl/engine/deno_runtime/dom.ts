@@ -8,6 +8,7 @@
 
 // @ts-ignore
 import { parseHTML } from "linkedom";
+import { installBrowserApis, installDomGlobals, resetScrollPosition } from "./browser_apis.ts";
 
 interface ScriptNode {
   getAttribute(name: string): string | null;
@@ -92,6 +93,27 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "outerWidth",
   "outerHeight",
   "devicePixelRatio",
+  "Image",
+  "requestAnimationFrame",
+  "cancelAnimationFrame",
+  "matchMedia",
+  "getComputedStyle",
+  "IntersectionObserver",
+  "ResizeObserver",
+  "XMLSerializer",
+  "CSS",
+  "NodeFilter",
+  "scrollTo",
+  "scroll",
+  "scrollBy",
+  "scrollX",
+  "scrollY",
+  "pageXOffset",
+  "pageYOffset",
+  "getSelection",
+  "alert",
+  "confirm",
+  "prompt",
 ]);
 
 function defineNavigatorProperty(name: string, value: unknown): void {
@@ -136,6 +158,8 @@ export function installBrowserEnvironment(): void {
     phantomGlobal.outerHeight = 1040;
     phantomGlobal.devicePixelRatio = 1;
   }
+
+  installBrowserApis();
 }
 
 export function configureNavigatorLanguages(languages: string[]): void {
@@ -215,6 +239,8 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
 
   phantomGlobal.document = document;
   phantomGlobal.window = windowProxy;
+  resetScrollPosition();
+  installDomGlobals(rawWindow);
 
   elementRegistry = Object.create(null);
   idCounter = 0;

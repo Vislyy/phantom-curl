@@ -8,6 +8,7 @@ from phantom_curl.exceptions import (
     JSRuntimeError,
     PhantomError,
     RequestTimeoutError,
+    WaitTimeoutError,
     StaleElementError,
 )
 from phantom_curl.models import (
@@ -19,6 +20,7 @@ from phantom_curl.models import (
     RetryConfig,
     StealthConfig,
     StorageState,
+    ConsoleMessage,
 )
 from phantom_curl.page import Page
 from phantom_curl.element import Element
@@ -33,6 +35,7 @@ __all__ = [
     "Response",
     "Element",
     "RetryConfig",
+    "ConsoleMessage",
     "StealthConfig",
     "StorageState",
     "PhantomError",
@@ -42,4 +45,5 @@ __all__ = [
     "JSRuntimeError",
     "RequestTimeoutError",
     "StaleElementError",
+    "WaitTimeoutError"
 ]

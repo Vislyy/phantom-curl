@@ -60,6 +60,23 @@ export function installTimerBridge(): void {
 
   g.clearInterval = g.clearTimeout;
 
+  g.requestAnimationFrame = function (callback: unknown): number {
+    if (typeof callback !== "function") {
+      throw new TypeError("requestAnimationFrame requires a function callback");
+    }
+    const cb = callback as (timestamp: number) => void;
+    return scheduleTimer(
+      () => cb(typeof performance !== "undefined" ? performance.now() : Date.now()),
+      16,
+      [],
+      false,
+    );
+  };
+
+  g.cancelAnimationFrame = function (id: unknown): void {
+    delete timers[Number(id)];
+  };
+
   g.queueMicrotask = function (callback: unknown): void {
     if (typeof callback !== "function") {
       throw new TypeError("queueMicrotask requires a function callback");
