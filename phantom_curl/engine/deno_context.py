@@ -38,7 +38,6 @@ class DenoContext:
     _RUNTIME_DIR = os.path.join(os.path.dirname(__file__), "deno_runtime")
     _RUNTIME_PATH = os.path.join(_RUNTIME_DIR, "runtime.ts")
     _CONFIG_PATH = os.path.join(_RUNTIME_DIR, "deno.json")
-    _LOCK_PATH = os.path.join(_RUNTIME_DIR, "deno.lock")
 
     def __init__(
         self,
@@ -90,8 +89,7 @@ class DenoContext:
             "--no-prompt",
             "--config",
             self._CONFIG_PATH,
-            "--lock",
-            self._LOCK_PATH,
+            "--no-lock",
             f"--allow-read={self._RUNTIME_DIR}",
             f"--v8-flags=--max-old-space-size={memory_mb}",
         ]
