@@ -6,6 +6,7 @@
  * module cache without spawning a new OS process.
  */
 
+import { installConsoleCapture } from "./browser_apis.ts";
 import { handleRequest } from "./ipc.ts";
 
 interface WorkerGlobalBridge {
@@ -17,17 +18,13 @@ interface WorkerGlobalBridge {
 const workerScope = globalThis as unknown as WorkerGlobalBridge;
 const postToSupervisor = workerScope.postMessage.bind(workerScope);
 
-// Redirect console output to stderr so supervisor stdout remains pure JSON IPC.
-const writeLog = (...args: unknown[]): void => console.error(...args);
-console.log = writeLog;
-console.info = writeLog;
-console.warn = writeLog;
-console.debug = writeLog;
+// Redirect console output to stderr (keeping stdout pure JSON IPC) and capture messages for Python.
+const rawStderr = installConsoleCapture();
 
 // Prevent unhandled Promise rejections from crashing the worker isolate.
 globalThis.addEventListener("unhandledrejection", (event) => {
   event.preventDefault();
-  console.error("[Deno Worker] Unhandled promise rejection:", event.reason);
+  rawStderr("[Deno Worker] Unhandled promise rejection:", event.reason);
 });
 
 // Hide Deno internals from untrusted page JavaScript.

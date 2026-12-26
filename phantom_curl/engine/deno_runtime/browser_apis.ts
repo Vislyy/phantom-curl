@@ -37,6 +37,71 @@ interface ScrollToOptions {
   behavior?: string;
 }
 
+export type ConsoleLevel = "log" | "info" | "warn" | "error" | "debug";
+
+export interface ConsoleEntry {
+  level: ConsoleLevel;
+  text: string;
+}
+
+const MAX_CONSOLE_MESSAGES = 500;
+let consoleQueue: ConsoleEntry[] = [];
+let consoleCaptureInstalled = false;
+
+function formatConsoleArg(arg: unknown): string {
+  if (typeof arg === "string") {
+    return arg;
+  }
+  if (arg instanceof Error) {
+    return arg.message ? `${arg.name}: ${arg.message}` : arg.name;
+  }
+  if (arg !== null && typeof arg === "object") {
+    try {
+      return JSON.stringify(arg);
+    } catch {
+      return String(arg);
+    }
+  }
+  return String(arg);
+}
+
+export function installConsoleCapture(): (...args: unknown[]) => void {
+  const rawStderr = console.error.bind(console);
+  if (consoleCaptureInstalled) {
+    return rawStderr;
+  }
+  consoleCaptureInstalled = true;
+
+  const makeLogger = (level: ConsoleLevel) => (...args: unknown[]): void => {
+    rawStderr(...args);
+    if (consoleQueue.length >= MAX_CONSOLE_MESSAGES) {
+      consoleQueue.shift();
+    }
+    consoleQueue.push({
+      level,
+      text: args.map(formatConsoleArg).join(" "),
+    });
+  };
+
+  console.log = makeLogger("log");
+  console.info = makeLogger("info");
+  console.warn = makeLogger("warn");
+  console.error = makeLogger("error");
+  console.debug = makeLogger("debug");
+
+  return rawStderr;
+}
+
+export function takeConsoleMessages(): ConsoleEntry[] {
+  const entries = consoleQueue;
+  consoleQueue = [];
+  return entries;
+}
+
+export function clearConsoleMessages(): void {
+  consoleQueue = [];
+}
+
 let currentScrollX = 0;
 let currentScrollY = 0;
 

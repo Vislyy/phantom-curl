@@ -726,3 +726,9 @@ class OriginPolicy:
         if port in {None, default_port}:
             return f"{scheme}://{rendered_host}"
         return f"{scheme}://{rendered_host}:{port}"
+
+
+@dataclass(frozen=True, slots=True)
+class ConsoleMessage:
+    log_level: str
+    text: str
