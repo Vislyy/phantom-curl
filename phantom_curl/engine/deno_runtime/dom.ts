@@ -21,6 +21,7 @@ export interface PhantomDocument {
   referrer: string;
   location?: unknown;
   currentScript?: unknown;
+  doctype?: { toString(): string } | null;
   documentElement?: { outerHTML: string } | null;
   body?: {
     insertAdjacentHTML(position: string, text: string): void;
@@ -191,7 +192,8 @@ export function serializeDocument(): string {
   if (!doc?.documentElement) {
     throw new ReferenceError("document is not defined");
   }
-  return doc.documentElement.outerHTML;
+  const doctype = doc.doctype ? `${doc.doctype.toString()}\n` : "";
+  return `${doctype}${doc.documentElement.outerHTML}`;
 }
 
 export function initDOM(html: string, url: string, referrer?: string | null): void {

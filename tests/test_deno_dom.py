@@ -117,3 +117,25 @@ def test_dom_exposes_browser_navigator_and_screen():
         assert ctx.eval("window.screen.width") == 1920
         assert ctx.eval("window.innerWidth") == 1920
 
+
+def test_dom_serialize_preserves_doctype():
+    """Test that serializeDocument preserves DOCTYPE when present and omits it when absent."""
+    with DenoContext() as ctx:
+        ctx.init_dom(
+            "<!DOCTYPE html><html><body><h1>With Doctype</h1></body></html>",
+            "https://example.com",
+        )
+        serialized_with = ctx.call("dom.serialize")
+        assert serialized_with.startswith("<!DOCTYPE html>\n<html")
+        assert "<h1>With Doctype</h1>" in serialized_with
+
+        ctx.reset()
+        ctx.init_dom(
+            "<html><body><h1>Without Doctype</h1></body></html>",
+            "https://example.com",
+        )
+        serialized_without = ctx.call("dom.serialize")
+        assert serialized_without.startswith("<html")
+        assert "<!DOCTYPE" not in serialized_without
+
+
