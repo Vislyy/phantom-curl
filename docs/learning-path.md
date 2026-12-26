@@ -82,7 +82,7 @@ Done means:
 ## 4. ESM loading (implemented via native Deno/V8 + local proxy)
 
 `ModuleLoader` runs `<script type="module">` natively in Deno (V8) through a
-per-navigation loopback `ModuleProxyServer` (`--allow-import=127.0.0.1:<port>`,
+page-scoped loopback `ModuleProxyServer` (`--allow-import=127.0.0.1:<port>`,
 no `--allow-net`), enforcing `OriginPolicy` and routing all module HTTP requests
 through `NetworkSession` (`curl_cffi`).
 
