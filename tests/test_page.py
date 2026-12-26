@@ -1503,5 +1503,52 @@ def test_page_captures_console_messages_and_resets_on_navigation(phantom_client,
     assert page.console_messages == []
 
 
+def test_page_click_submits_post_form_urlencoded(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/post-form-page/")
+
+    username = page.query_selector("#post-user")
+    submit = page.query_selector("#post-submit")
+    assert username is not None
+    assert submit is not None
+
+    username.type("phantom_user")
+    submit.click()
+
+    assert page.url == f"{http_server}/post-form-target/"
+    assert page.body is not None
+    assert page.body.get_attribute("data-username") == "phantom_user"
+    assert page.body.get_attribute("data-remember") == "on"
+    assert page.body.get_attribute("data-unused") == ""
+    assert page.body.get_attribute("data-content-type") == "application/x-www-form-urlencoded"
+    assert page.body.get_attribute("data-referer") == f"{http_server}/post-form-page/"
+
+
+def test_page_click_submits_multipart_post_form_and_follows_redirect(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/post-form-page/")
+
+    submit = page.query_selector("#mp-submit")
+    assert submit is not None
+    submit.click()
+
+    assert page.url == f"{http_server}/post-form-done/"
+    assert page.body is not None
+    assert page.body.get_attribute("data-session") == "mp-ok"
+
+
+def test_page_click_does_not_submit_prevented_post_form(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/post-form-page/")
+
+    submit = page.query_selector("#prevented-post-submit")
+    assert submit is not None
+    submit.click()
+
+    assert page.url == f"{http_server}/post-form-page/"
+    assert page.body is not None
+    assert page.body.get_attribute("prevented-post-ran") == "yes"
+
+
+
 
 

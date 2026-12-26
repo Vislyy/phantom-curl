@@ -41,8 +41,15 @@ interface HistoryEntry {
   url: string;
 }
 
+export interface PendingNavigation {
+  url: string;
+  method: "GET" | "POST";
+  body?: string;
+  contentType?: string;
+}
+
 // --- Navigation state ---
-let pendingNavigations: string[] = [];
+let pendingNavigations: PendingNavigation[] = [];
 let setLocationForHistoryFn: ((value: unknown) => string) | null = null;
 
 // --- Cookie state ---
@@ -88,7 +95,7 @@ export function installNavigationBridge(): void {
     },
     set(value: unknown): void {
       currentHref = String(value);
-      pendingNavigations.push(currentHref);
+      pendingNavigations.push({ url: currentHref, method: "GET" });
     },
   });
 
@@ -101,7 +108,11 @@ export function installNavigationBridge(): void {
   };
 }
 
-export function takePendingNavigations(): string[] {
+export function queueNavigation(entry: PendingNavigation): void {
+  pendingNavigations.push(entry);
+}
+
+export function takePendingNavigations(): PendingNavigation[] {
   const pending = pendingNavigations;
   pendingNavigations = [];
   return pending;
