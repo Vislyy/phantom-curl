@@ -1,4 +1,4 @@
-"""A small static ES-module loader with explicit cross-origin controls."""
+"""Native Deno ES-module loader backed by a local loopback HTTP proxy."""
 
 from __future__ import annotations
 
@@ -22,8 +22,10 @@ from phantom_curl.utils.request_builder import build_request_options
 
 
 class ModuleLoader:
-    """"""
+    """Executes inline and external ES modules natively in Deno via ``ModuleProxyServer``."""
+
     def __init__(self, context: DenoContext, proxy: ModuleProxyServer, page_url: str, origin_policy: OriginPolicy):
+        """Bind a module loader to one page's Deno context, proxy server, and origin policy."""
         self._context = context
         self._proxy = proxy
         self._page_url = page_url
@@ -31,10 +33,12 @@ class ModuleLoader:
         self._origin_policy = origin_policy
 
     def execute_inline(self, source: str, node_id: str) -> None:
+        """Register an inline ``<script type="module">`` in the proxy and import it in V8."""
         proxy_url = self._proxy.register_inline(node_id, source)
         self._import(proxy_url, entry_url=f"{self._page_url}#inline-{node_id}")
 
     def execute_external(self, source_url: str) -> None:
+        """Validate ``source_url`` against ``OriginPolicy`` and import it through the proxy."""
         real_url = urljoin(self._page_url, source_url)
         target_origin = self._proxy.origin(real_url)
         if not self._origin_policy.allows(self._page_origin, target_origin):
@@ -46,6 +50,7 @@ class ModuleLoader:
         self._import(proxy_url, entry_url=real_url)
 
     def _import(self, proxy_url: str, entry_url: str) -> None:
+        """Invoke Deno's native ``import()`` and surface proxy or JS execution errors."""
         self._proxy.last_error = None
         try:
             self._proxy.requested_urls = []
@@ -61,13 +66,15 @@ class ModuleLoader:
 
 
 class ModuleProxyServer:
-    """"""
+    """Loopback HTTP server that proxies Deno ``import()`` requests through ``NetworkSession``."""
+
     def __init__(
         self,
         session: NetworkSession,
         page_url: str,
         origin_policy: OriginPolicy,
     ) -> None:
+        """Start a daemon ``ThreadingHTTPServer`` on an ephemeral ``127.0.0.1`` port."""
         proxy = self
 
         self._session = session
@@ -78,10 +85,14 @@ class ModuleProxyServer:
         self.requested_urls: list[str] = []
 
         class _RequestHandler(BaseHTTPRequestHandler):
+            """Internal HTTP handler forwarding GET requests to ``ModuleProxyServer``."""
+
             def do_GET(self) -> None:
+                """Serve a requested inline or proxied ES module."""
                 proxy._handle_get(self)
 
             def log_message(self, format: str, *args: object) -> None:
+                """Silence default stderr request logging."""
                 pass
 
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _RequestHandler)
@@ -104,6 +115,7 @@ class ModuleProxyServer:
 
     @staticmethod
     def origin(url: str) -> str:
+        """Normalize and return the ``scheme://host[:port]`` origin of an HTTP(S) URL."""
         parsed = urlsplit(url)
         if parsed.scheme not in {"http", "https"} or parsed.hostname is None:
             raise InterceptorError("Module URLs must resolve to an HTTP or HTTPS origin")
@@ -121,6 +133,7 @@ class ModuleProxyServer:
         return f"{scheme}://{host}:{port}"
 
     def _send_text(self, handler: BaseHTTPRequestHandler, status: int, body: str, content_type: str = "application/javascript; charset=utf-8") -> None:
+        """Write a UTF-8 HTTP response with ``Content-Type`` and ``Content-Length`` headers."""
         encoded = body.encode("utf-8")
         handler.send_response(status)
         handler.send_header("Content-Type", content_type)
@@ -129,7 +142,7 @@ class ModuleProxyServer:
         handler.wfile.write(encoded)
 
     def url_for(self, real_url: str) -> str:
-        """Returns a real URL if it is page-same-origin, otherwise returns a proxy URL that will fetch it."""
+        """Map a real module URL to its local proxy URL (same-origin path or ``/__phantom_origin__/`` prefix)."""
         parsed = urlsplit(real_url)
         path = parsed.path or "/"
         path_and_query = f"{path}?{parsed.query}" if parsed.query else path
@@ -139,6 +152,7 @@ class ModuleProxyServer:
             return f"{self._base_url}/__phantom_origin__/{parsed.scheme}/{parsed.netloc}{path_and_query}"
 
     def _decode_path(self, raw_path: str) -> str:
+        """Translate a local proxy request path back into its target HTTP(S) URL."""
         if raw_path.startswith("/__phantom_origin__/"):
             rest = raw_path.removeprefix("/__phantom_origin__/")
             scheme, netloc, tail = rest.split("/", 2)
@@ -147,12 +161,14 @@ class ModuleProxyServer:
             return f"{self._page_origin}{raw_path}"
 
     def register_inline(self, node_id: str, source: str) -> str:
+        """Store an inline module's source under the page directory and return its proxy URL."""
         fake_url = urljoin(self._page_url, f"__phantom_inline_{node_id}.js")
         inline_path = urlsplit(fake_url).path
         self._inline_modules[inline_path] = source
         return f"{self._base_url}{inline_path}"
 
     def _handle_get(self, handler: BaseHTTPRequestHandler) -> None:
+        """Serve an inline module or fetch an allowed remote module through ``NetworkSession``."""
         if handler.path in self._inline_modules:
             self._send_text(handler, 200, self._inline_modules[handler.path])
             return
@@ -213,5 +229,6 @@ class ModuleProxyServer:
         self._send_text(handler, status=200, body=response.text)
 
     def close(self) -> None:
+        """Stop the local HTTP server and release its listening socket."""
         self._server.shutdown()
         self._server.server_close()

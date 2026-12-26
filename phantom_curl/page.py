@@ -109,6 +109,7 @@ class Page:
 
     @property
     def _context(self) -> DenoContext:
+        """Lazily initialize and return the active ``DenoContext`` for this page."""
         if self._closed:
             raise JSRuntimeError("Cannot use a closed Page")
         if self._context_instance is None:
@@ -118,6 +119,7 @@ class Page:
 
     @property
     def _dom_builder(self) -> DOMBuilder:
+        """Lazily initialize and return the ``DOMBuilder`` bound to this page's context."""
         if self._closed:
             raise JSRuntimeError("Cannot use a closed Page")
         if self._dom_builder_instance is None:
@@ -126,6 +128,7 @@ class Page:
         return self._dom_builder_instance
 
     def _close_runtime(self) -> None:
+        """Terminate the Deno subprocess and local module proxy, clearing bridge references."""
         if self._context_instance is not None:
             self._context_instance.close()
             self._context_instance = None
@@ -143,12 +146,15 @@ class Page:
         self._close_runtime()
 
     def __enter__(self) -> Page:
+        """Enter the context manager and return this page."""
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the page runtime when exiting the context manager."""
         self.close()
 
     def __del__(self) -> None:
+        """Best-effort cleanup of the Deno subprocess on garbage collection."""
         try:
             self.close()
         except Exception:
@@ -156,32 +162,39 @@ class Page:
 
     @property
     def html(self) -> str:
+        """Return the current serialized HTML document (including DOCTYPE when present)."""
         return self._dom_builder.serialize()
 
     @property
     def title(self) -> str:
+        """Return the document ``<title>`` text, or an empty string if absent."""
         title = self.query_selector("title")
         return title.text if title else ""
 
     @property
     def text(self) -> str:
+        """Return the visible text content of ``<body>``, or an empty string if absent."""
         body = self.query_selector("body")
         return body.text if body else ""
 
     @property
     def body(self) -> Optional[Element]:
+        """Return the ``<body>`` element proxy, or ``None`` if absent."""
         return self.query_selector("body")
 
     @property
     def head(self) -> Optional[Element]:
+        """Return the ``<head>`` element proxy, or ``None`` if absent."""
         return self.query_selector("head")
 
     @property
     def status_code(self) -> Optional[int]:
+        """Return the HTTP status code of the last navigation, or ``None`` before loading."""
         return self.response.status_code if self.response is not None else None
 
     @property
     def ok(self) -> Optional[bool]:
+        """Return whether the last navigation succeeded (2xx), or ``None`` before loading."""
         return self.response.ok if self.response is not None else None
 
     @property
@@ -309,6 +322,7 @@ class Page:
         self._timer_bridge = TimerBridge(self._context, install=False)
 
     def _apply_cookie_writes(self, writes: list[Any]) -> None:
+        """Apply queued ``document.cookie`` writes to the shared cookie jar and refresh JS state."""
         if self.url is None:
             return
         for cookie_string in writes:
@@ -392,6 +406,7 @@ class Page:
                 raise InterceptorError("sessionStorage bridge received invalid operation data")
 
     def _sync_document_cookie(self) -> None:
+        """Push the current origin's ``document.cookie`` string from Python into the JS runtime."""
         if self.url is None:
             return
         
@@ -399,6 +414,7 @@ class Page:
         self._context.call("cookies.replace", cookie_string)
 
     def _take_pending_navigations(self) -> Optional[str]:
+        """Consume queued JS navigations and return the last valid HTTP(S) target URL, if any."""
         if self.url is None or self._context_instance is None:
             return None
 
@@ -480,6 +496,7 @@ class Page:
             )
 
     def _execute_pending_scripts(self, prefetched_scripts: Optional[list[dict[str, str]]] = None) -> None:
+        """Discover and run any unexecuted inline, external, or module scripts in document order."""
         scripts = prefetched_scripts
         while True:
             if scripts is None:
@@ -515,6 +532,7 @@ class Page:
         self._drain_runtime()
 
     def _execute_script(self, entry, url):
+        """Execute a single classic or module script entry and record errors in ``script_errors``."""
         is_classic_script = entry["code_type"] != "module"
 
         self._context.call("dom.setCurrentScript", entry["node_id"], is_classic_script)
@@ -641,6 +659,7 @@ class Page:
         return response if followed_response is None else followed_response
 
     def content(self) -> str:
+        """Return the current serialized HTML document (alias for ``Page.html``)."""
         return self.html
 
     def query_selector(self, selector: str) -> Optional[Element]:

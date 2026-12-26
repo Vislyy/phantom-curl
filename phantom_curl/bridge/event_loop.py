@@ -11,6 +11,7 @@ class TimerBridge:
     """Install JavaScript timer APIs and expose due callbacks to ``Page``."""
 
     def __init__(self, context: DenoContext, install: bool = True) -> None:
+        """Create a timer bridge for ``context``, optionally installing JS timer APIs."""
         self._context = context
         if install:
             self._context.call("timers.install")
