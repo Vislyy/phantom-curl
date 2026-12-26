@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import time
 
-from typing import Any, ClassVar, FrozenSet, Optional
+from typing import Any, Callable, ClassVar, FrozenSet, Optional, TypeVar
 from urllib.parse import urljoin, urlsplit
 
 from phantom_curl.bridge.interceptor import FetchInterceptor
@@ -33,11 +33,13 @@ from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.engine.dom_builder import DOMBuilder
 from phantom_curl.element import Element
 from phantom_curl.models import OriginPolicy, Response
-from phantom_curl.exceptions import InterceptorError, JSRuntimeError
+from phantom_curl.exceptions import InterceptorError, JSRuntimeError, WaitTimeoutError
 from phantom_curl.network.session import NetworkSession
 from phantom_curl.utils.request_builder import build_request_options
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 class Page:
     """
@@ -724,6 +726,63 @@ class Page:
         self._drain_runtime(timeout)
         self._execute_pending_scripts()
         self._follow_queued_navigation()
+
+    def _wait_until(
+        self,
+        predicate: Callable[[], Optional[T]],
+        timeout: float,
+        timeout_message: str,
+    ) -> T:
+        """Advance the page event loop timer-by-timer until ``predicate`` returns a truthy value."""
+        if timeout < 0:
+            raise ValueError("timeout must be non-negative")
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        if self._context_instance is None:
+            raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            result = predicate()
+            if result:
+                return result
+
+            scripts = self._drain_runtime(0.0)
+            self._execute_pending_scripts(prefetched_scripts=scripts)
+            self._follow_queued_navigation()
+
+            result = predicate()
+            if result:
+                return result
+
+            if self._timer_bridge is None:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            delay_ms = self._timer_bridge.milliseconds_until_next_timer()
+            if delay_ms is None:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            if time.monotonic() + delay_ms / 1000.0 > deadline:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+
+    def wait_for_selector(self, selector: str, timeout: float = 5.0) -> Element:
+        """Wait up to ``timeout`` seconds for an element matching ``selector`` to appear."""
+        return self._wait_until(
+            lambda: self.query_selector(selector),
+            timeout=timeout,
+            timeout_message=f"Timed out after {timeout}s waiting for selector {selector!r}",
+        )
+
+    def wait_for_function(self, js_expression: str, timeout: float = 5.0) -> Any:
+        """Wait up to ``timeout`` seconds for ``js_expression`` to evaluate to a truthy value."""
+        return self._wait_until(
+            lambda: self._context.eval(js_expression),
+            timeout=timeout,
+            timeout_message=f"Timed out after {timeout}s waiting for js expression: {js_expression[:500]!r}...",
+        )
 
     def eval(self, js_code: str) -> Any:
         """Alias for :meth:`evaluate`, retained for a concise interactive API."""

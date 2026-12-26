@@ -8,6 +8,7 @@ from phantom_curl.exceptions import (
     JSRuntimeError,
     PhantomError,
     RequestTimeoutError,
+    WaitTimeoutError,
     StaleElementError,
 )
 from phantom_curl.models import (
@@ -42,4 +43,5 @@ __all__ = [
     "JSRuntimeError",
     "RequestTimeoutError",
     "StaleElementError",
+    "WaitTimeoutError"
 ]

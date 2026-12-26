@@ -1,6 +1,9 @@
 import json
+import time
 
-from phantom_curl import OriginPolicy, PhantomClient, StealthConfig
+import pytest
+
+from phantom_curl import OriginPolicy, PhantomClient, StealthConfig, WaitTimeoutError
 from phantom_curl.models import StorageState
 from phantom_curl.exceptions import JSRuntimeError
 
@@ -1343,4 +1346,109 @@ def test_page_runtime_is_lazy_and_closed_with_client(http_server: str) -> None:
         assert "closed" in str(error).lower()
     else:
         raise AssertionError("Expected closed page to reject eval()")
+
+
+def test_wait_for_selector_returns_immediately_when_element_exists(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+
+    body = page.wait_for_selector("body", timeout=0.0)
+    assert body.get_attribute("inline-ran") == "yes"
+
+
+def test_wait_for_selector_stops_early_before_later_timers(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        setTimeout(() => {
+            const el = document.createElement('div');
+            el.id = 'ready-now';
+            el.textContent = 'Loaded early';
+            document.body.appendChild(el);
+        }, 30);
+        setTimeout(() => {
+            document.body.setAttribute('late-timer-ran', 'yes');
+        }, 5000);
+        """
+    )
+
+    started = time.monotonic()
+    element = page.wait_for_selector("#ready-now", timeout=4.0)
+    elapsed = time.monotonic() - started
+
+    assert element.text == "Loaded early"
+    assert elapsed < 1.5
+    assert page.body is not None
+    assert page.body.get_attribute("late-timer-ran") is None
+
+
+def test_wait_for_selector_waits_for_timer_and_fetch_chain(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        setTimeout(() => {
+            fetch('/api/value')
+                .then((res) => res.json())
+                .then((data) => {
+                    const el = document.createElement('span');
+                    el.id = 'from-fetch';
+                    el.textContent = data.value;
+                    document.body.appendChild(el);
+                });
+        }, 25);
+        """
+    )
+
+    element = page.wait_for_selector("#from-fetch", timeout=2.0)
+    assert element.text == "from-api"
+
+
+def test_wait_for_selector_errors_and_timeouts(phantom_client, http_server: str) -> None:
+    unloaded = phantom_client.new_page()
+    with pytest.raises(WaitTimeoutError) as unloaded_exc:
+        unloaded.wait_for_selector("#missing", timeout=0.5)
+    assert unloaded_exc.value.timeout == 0.5
+    assert unloaded._context_instance is None
+
+    page = phantom_client.new_page(f"{http_server}/page/")
+
+    with pytest.raises(ValueError, match="non-negative"):
+        page.wait_for_selector("#missing", timeout=-1.0)
+
+    # Idle page fails fast instead of sleeping the full timeout.
+    started = time.monotonic()
+    with pytest.raises(WaitTimeoutError) as idle_exc:
+        page.wait_for_selector("#never-appears", timeout=5.0)
+    assert idle_exc.value.timeout == 5.0
+    assert time.monotonic() - started < 1.0
+
+    # Pending timer beyond deadline also raises WaitTimeoutError promptly.
+    page.eval("setTimeout(() => { const d = document.createElement('div'); d.id = 'too-late'; document.body.appendChild(d); }, 5000);")
+    started = time.monotonic()
+    with pytest.raises(WaitTimeoutError) as late_exc:
+        page.wait_for_selector("#too-late", timeout=0.05)
+    assert late_exc.value.timeout == 0.05
+    assert time.monotonic() - started < 1.0
+
+    page.close()
+    with pytest.raises(JSRuntimeError, match="closed"):
+        page.wait_for_selector("body", timeout=0.5)
+
+
+def test_wait_for_function_waits_for_truthy_value_and_times_out(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        window.readyPayload = null;
+        setTimeout(() => { window.readyPayload = 0; }, 15);
+        setTimeout(() => { window.readyPayload = { ok: true, count: 3 }; }, 35);
+        """
+    )
+
+    result = page.wait_for_function("window.readyPayload", timeout=2.0)
+    assert result == {"ok": True, "count": 3}
+
+    with pytest.raises(WaitTimeoutError) as exc_info:
+        page.wait_for_function("window.neverSet === true", timeout=1.0)
+    assert exc_info.value.timeout == 1.0
+
 
