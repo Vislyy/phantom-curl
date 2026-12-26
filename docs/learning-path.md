@@ -58,8 +58,10 @@ or all HTTP(S) origins. This is not CORS: there are no preflights or
 `Access-Control-Allow-*` checks, and cross-origin fetches retain the shared
 session's ordinary cookie behavior. `AbortController` can cancel a fetch while
 it is still in the JavaScript queue, but cannot interrupt an already running
-blocking HTTP request. The bridge deliberately does not implement CORS,
-redirects, streams, or `Request`.
+blocking HTTP request. Redirect modes (`"follow"`, `"manual"`, `"error"`) are
+handled hop-by-hop with `OriginPolicy` checks, 301/302/303 vs 307/308 method
+and body rules, and `response.redirected`. The bridge deliberately does not
+implement CORS, streams, or `Request`.
 
 Research topics: JSON-RPC across a Python/Deno process boundary, URL joining,
 and Promise microtasks / deterministic timer queues.

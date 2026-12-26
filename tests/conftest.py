@@ -469,6 +469,42 @@ class _TestHandler(BaseHTTPRequestHandler):
             self._send(200, body, "text/html")
             return
 
+        if parsed.path == "/api/redirect/start":
+            self.send_response(302)
+            self.send_header("Location", "target")
+            self.send_header("Set-Cookie", "hop_cookie=from-redirect; Path=/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if parsed.path == "/api/redirect/target":
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+            self._send_json(
+                200,
+                {
+                    "method": "GET",
+                    "hop_cookie": cookies["hop_cookie"].value if "hop_cookie" in cookies else None,
+                    "authorization": self.headers.get("Authorization"),
+                    "content_type": self.headers.get("Content-Type"),
+                },
+            )
+            return
+
+        if parsed.path == "/api/redirect/loop":
+            self.send_response(302)
+            self.send_header("Location", "/api/redirect/loop")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if parsed.path == "/api/redirect/to":
+            target = parse_qs(parsed.query).get("url", [""])[0]
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if parsed.path == "/modules/math.js":
             type(self).math_module_requests += 1
             self._send(200, b"export const answer = 42;\nexport default 'math';", "text/javascript")
@@ -909,6 +945,31 @@ class _TestHandler(BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", f"post_session={cookie_val}; Path=/")
             self.send_header("Content-Length", "0")
             self.end_headers()
+            return
+
+        if path in {"/api/redirect/post-302", "/api/redirect/post-303", "/api/redirect/post-307"}:
+            status_code = int(path.rsplit("-", 1)[1])
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length > 0:
+                self.rfile.read(content_length)
+            self.send_response(status_code)
+            self.send_header("Location", "/api/redirect/target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if path == "/api/redirect/target":
+            content_length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(content_length).decode()
+            self._send_json(
+                200,
+                {
+                    "method": "POST",
+                    "body": raw_body,
+                    "content_type": self.headers.get("Content-Type"),
+                    "authorization": self.headers.get("Authorization"),
+                },
+            )
             return
 
         if path != "/post":
