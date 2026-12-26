@@ -7,7 +7,7 @@ name = "phantom-curl"
 version = "0.1.0"
 description = "HTTP client with TLS impersonation and an embedded JavaScript/DOM runtime"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {file = "LICENSE"}
 authors = [
     { name = "Vislyy", email = "visslyxd@gmail.com" }
