@@ -32,7 +32,7 @@ from phantom_curl.bridge.module_server import ModuleLoader, ModuleProxyServer
 from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.engine.dom_builder import DOMBuilder
 from phantom_curl.element import Element
-from phantom_curl.models import OriginPolicy, Response, ConsoleMessage
+from phantom_curl.models import OriginPolicy, Response, ConsoleMessage, NavigationData
 from phantom_curl.exceptions import InterceptorError, JSRuntimeError, WaitTimeoutError
 from phantom_curl.network.session import NetworkSession
 from phantom_curl.utils.request_builder import build_request_options
@@ -419,7 +419,7 @@ class Page:
         cookie_string = self._session.cookies.document_cookie_string(self.url)
         self._context.call("cookies.replace", cookie_string)
 
-    def _take_pending_navigations(self) -> Optional[str]:
+    def _take_pending_navigations(self) -> Optional[NavigationData]:
         """Consume queued JS navigations and return the last valid HTTP(S) target URL, if any."""
         if self.url is None or self._context_instance is None:
             return None
@@ -430,21 +430,33 @@ class Page:
         if not pending_navigations:
             return None
 
-        requested_url = pending_navigations[-1]
+        entry = pending_navigations[-1]
+        if not isinstance(entry, dict):
+            return None
+
+        requested_url = entry.get("url")
+        method = entry.get("method", "GET")
         if not isinstance(requested_url, str) or not requested_url:
+            return None
+        if method not in ("GET", "POST"):
             return None
 
         final_url = urljoin(self.url, requested_url)
 
         if urlsplit(final_url).scheme in ("http", "https"):
-            return final_url
+            return NavigationData(
+                url=final_url,
+                method=method,
+                body=entry.get("body"),
+                content_type=entry.get("contentType"),
+            )
 
         return None
 
     def _follow_queued_navigation(self) -> Optional[Response]:
         """Follow one queued JS navigation after the current JS work is stable."""
-        target_url = self._take_pending_navigations()
-        if target_url is None:
+        navigation_data = self._take_pending_navigations()
+        if navigation_data is None:
             return None
 
         if self._automatic_navigation_depth >= self._MAX_AUTOMATIC_NAVIGATIONS:
@@ -456,8 +468,8 @@ class Page:
             return None
 
         self._automatic_navigation_depth += 1
-        try:
-            return self.goto(target_url)
+        try:    
+            return self._navigate(navigation_data)
         finally:
             self._automatic_navigation_depth -= 1
 
@@ -591,44 +603,24 @@ class Page:
         finally:
             self._context.call("dom.setCurrentScript", None, False)
 
-    def goto(self, url: str) -> Response:
-        """
-        Navigates this page to the given URL.
-
-        Performs a real HTTP GET request for `url`, then parses the
-        resulting HTML body into a live DOM document inside this
-        page's JS context, replacing any document previously loaded
-        via a prior goto() call.
-
-        Args:
-            url: The URL to navigate to.
-
-        Returns:
-            The raw Response object for the navigation request, in
-            case the caller needs access to the status code, headers,
-            or cookies set during navigation.
-
-        Raises:
-            NetworkError: If the underlying HTTP request fails (see
-                NetworkSession.request).
-            DOMBuildError: If the response body could not be parsed
-                as HTML.
-
-        Note:
-            Inline <script> tags found in the loaded document are
-            executed in document order after the DOM is built. If an
-            inline script raises an error during execution, the error is
-            logged and recorded in `self.script_errors`, but execution
-            continues with the remaining scripts (mirroring how a real
-            browser does not halt page load on a single script error).
-            External <script src="..."> tags are fetched and executed.
-        """
+    def _navigate(self, navigation_data: NavigationData) -> Response:
+        """Perform a GET or POST document navigation and initialize the resulting DOM."""
         if self._closed:
             raise JSRuntimeError("Cannot use a closed Page")
 
         previous_url = self.url
+        headers: dict[str, str] = {}
+        if navigation_data.content_type is not None:
+            headers["Content-Type"] = navigation_data.content_type
+        if previous_url:
+            headers["Referer"] = previous_url
 
-        request_options = build_request_options(method="GET", url=url)
+        request_options = build_request_options(
+            method=navigation_data.method,
+            url=navigation_data.url,
+            headers=headers or None,
+            data=navigation_data.body,
+        )
         response = self._session.request(request_options)
 
         self.url = response.url
@@ -666,6 +658,40 @@ class Page:
         self.response = response
         followed_response = self._follow_queued_navigation()
         return response if followed_response is None else followed_response
+
+    def goto(self, url: str) -> Response:
+        """
+        Navigates this page to the given URL.
+
+        Performs a real HTTP GET request for `url`, then parses the
+        resulting HTML body into a live DOM document inside this
+        page's JS context, replacing any document previously loaded
+        via a prior goto() call.
+
+        Args:
+            url: The URL to navigate to.
+
+        Returns:
+            The raw Response object for the navigation request, in
+            case the caller needs access to the status code, headers,
+            or cookies set during navigation.
+
+        Raises:
+            NetworkError: If the underlying HTTP request fails (see
+                NetworkSession.request).
+            DOMBuildError: If the response body could not be parsed
+                as HTML.
+
+        Note:
+            Inline <script> tags found in the loaded document are
+            executed in document order after the DOM is built. If an
+            inline script raises an error during execution, the error is
+            logged and recorded in `self.script_errors`, but execution
+            continues with the remaining scripts (mirroring how a real
+            browser does not halt page load on a single script error).
+            External <script src="..."> tags are fetched and executed.
+        """
+        return self._navigate(NavigationData(url=url, method="GET"))
 
     def content(self) -> str:
         """Return the current serialized HTML document (alias for ``Page.html``)."""

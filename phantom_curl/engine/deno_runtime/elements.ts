@@ -7,6 +7,7 @@
  */
 
 import { getElementByHandle } from "./dom.ts";
+import { queueNavigation } from "./navigation.ts";
 
 interface LegacyEvent {
   initEvent(type: string, bubbles?: boolean, cancelable?: boolean): void;
@@ -69,6 +70,65 @@ function setChecked(control: DomElementLike, value: boolean): void {
   } else {
     control.removeAttribute("checked");
   }
+}
+
+function escapeMultipartFieldName(name: string): string {
+  return name.replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
+}
+
+function encodeMultipartFormEntries(entries: [string, string][]): { body: string; contentType: string } {
+  const boundary = "----PhantomCurlFormBoundary" + Math.random().toString(16).slice(2);
+  const chunks: string[] = [];
+  for (const [name, value] of entries) {
+    chunks.push(
+      `--${boundary}\r\n` +
+        `Content-Disposition: form-data; name="${escapeMultipartFieldName(name)}"\r\n\r\n` +
+        `${value}\r\n`,
+    );
+  }
+  chunks.push(`--${boundary}--\r\n`);
+  return {
+    body: chunks.join(""),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+  };
+}
+
+function collectFormEntries(form: DomElementLike, submitter: DomElementLike): [string, string][] {
+  const entries: [string, string][] = [];
+
+  for (const control of form.querySelectorAll("[name]")) {
+    if (control.hasAttribute("disabled")) {
+      continue;
+    }
+
+    const controlTag = String(control.tagName).toLowerCase();
+    const controlType = String(control.getAttribute("type") || "").toLowerCase();
+    if (
+      (controlTag === "button" || controlType === "submit" || controlType === "image") &&
+      control !== submitter
+    ) {
+      continue;
+    }
+    if (controlType === "button" || controlType === "reset" || controlType === "file") {
+      continue;
+    }
+
+    const isCheckable = controlType === "checkbox" || controlType === "radio";
+    const isChecked = Boolean(control.checked) || control.hasAttribute("checked");
+    if (isCheckable && !isChecked) {
+      continue;
+    }
+
+    const controlName = control.getAttribute("name");
+    if (controlName !== null) {
+      const rawValue = control.value !== undefined && control.value !== ""
+        ? String(control.value)
+        : (isCheckable && !control.hasAttribute("value") ? "on" : String(control.value || ""));
+      entries.push([controlName, rawValue]);
+    }
+  }
+
+  return entries;
 }
 
 export function getElementText(handleId: string): string {
@@ -234,45 +294,56 @@ export function clickElement(handleId: string): void {
 
   const method = String(
     submitter.getAttribute("formmethod") || form.getAttribute("method") || "get",
-  ).toLowerCase();
-  if (method !== "get") {
+  ).toLowerCase().trim();
+  if (method !== "get" && method !== "post") {
     return;
   }
 
   const formAction =
     submitter.getAttribute("formaction") || form.getAttribute("action") || locationObj.href;
   const targetUrl = new URL(formAction, locationObj.href);
-  const parameters = new URLSearchParams();
+  const entries = collectFormEntries(form, submitter);
 
-  for (const control of form.querySelectorAll("[name]")) {
-    if (control.hasAttribute("disabled")) {
-      continue;
+  if (method === "get") {
+    const parameters = new URLSearchParams();
+    for (const [name, value] of entries) {
+      parameters.append(name, value);
     }
-
-    const controlTag = String(control.tagName).toLowerCase();
-    const controlType = String(control.getAttribute("type") || "").toLowerCase();
-    if (
-      (controlTag === "button" || controlType === "submit" || controlType === "image") &&
-      control !== submitter
-    ) {
-      continue;
-    }
-    if (controlType === "button" || controlType === "reset" || controlType === "file") {
-      continue;
-    }
-    const isChecked = Boolean(control.checked) || control.hasAttribute("checked");
-    if ((controlType === "checkbox" || controlType === "radio") && !isChecked) {
-      continue;
-    }
-
-    const controlName = control.getAttribute("name");
-    if (controlName !== null) {
-      parameters.append(controlName, String(control.value || ""));
-    }
+    targetUrl.search = parameters.toString() ? "?" + parameters.toString() : "";
+    locationObj.href = targetUrl.href;
+    return;
   }
 
-  targetUrl.search = parameters.toString() ? "?" + parameters.toString() : "";
-  locationObj.href = targetUrl.href;
+  const enctype = String(
+    submitter.getAttribute("formenctype") || form.getAttribute("enctype") ||
+      "application/x-www-form-urlencoded",
+  ).toLowerCase().trim();
+
+  let body: string;
+  let contentType: string;
+  if (enctype === "multipart/form-data") {
+    const encoded = encodeMultipartFormEntries(entries);
+    body = encoded.body;
+    contentType = encoded.contentType;
+  } else if (enctype === "text/plain") {
+    body = entries.map(([name, value]) => `${name}=${value}`).join("\r\n") +
+      (entries.length > 0 ? "\r\n" : "");
+    contentType = "text/plain; charset=utf-8";
+  } else {
+    const parameters = new URLSearchParams();
+    for (const [name, value] of entries) {
+      parameters.append(name, value);
+    }
+    body = parameters.toString();
+    contentType = "application/x-www-form-urlencoded";
+  }
+
+  queueNavigation({
+    url: targetUrl.href,
+    method: "POST",
+    body,
+    contentType,
+  });
 }
 
 export function typeElement(handleId: string, text: string): void {
