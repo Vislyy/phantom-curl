@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import time
 
-from typing import Any, ClassVar, FrozenSet, Optional
+from typing import Any, Callable, ClassVar, FrozenSet, Optional, TypeVar
 from urllib.parse import urljoin, urlsplit
 
 from phantom_curl.bridge.interceptor import FetchInterceptor
@@ -32,12 +32,14 @@ from phantom_curl.bridge.module_server import ModuleLoader, ModuleProxyServer
 from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.engine.dom_builder import DOMBuilder
 from phantom_curl.element import Element
-from phantom_curl.models import OriginPolicy, Response
-from phantom_curl.exceptions import InterceptorError, JSRuntimeError
+from phantom_curl.models import OriginPolicy, Response, ConsoleMessage
+from phantom_curl.exceptions import InterceptorError, JSRuntimeError, WaitTimeoutError
 from phantom_curl.network.session import NetworkSession
 from phantom_curl.utils.request_builder import build_request_options
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 class Page:
     """
@@ -102,6 +104,7 @@ class Page:
 
         self.response: Optional[Response] = None
         self.script_errors: list[Exception] = []
+        self.console_messages: list[ConsoleMessage] = []
 
         self.url: Optional[str] = None
         self.origin: str = ""
@@ -245,7 +248,6 @@ class Page:
         self._executed_scripts_ids = set()
         self._pending_navigations = []
 
-
     def _install_fetch_bridge(self) -> None:
         """Expose the supported asynchronous fetch subset to page scripts."""
         if self.url is None:
@@ -332,6 +334,10 @@ class Page:
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
         self._context.call("cookies.replace", cookie_string)
+
+    def _process_js_logs(self, console_logs: list[Any]) -> None:
+        for log in console_logs:
+            self.console_messages.append(ConsoleMessage(log["level"], log["text"]))
 
     def _process_fetches(self, pending) -> bool:
         """Send queued fetch requests and report whether the queue contained work."""
@@ -468,11 +474,13 @@ class Page:
                 self._pending_navigations.extend(state["navigations"])
             if state["cookieWrites"]:
                 self._apply_cookie_writes(state["cookieWrites"])
+            if state["consoleMessages"]:
+                self._process_js_logs(state["consoleMessages"])
 
             processed_network = self._process_fetches(state["fetches"])
             processed_network = self._process_xhrs(state["xhrs"]) or processed_network
             if processed_network:
-                continue
+                continue 
 
             if state["dueTimers"]:
                 for timer_id in state["dueTimers"]:
@@ -650,6 +658,7 @@ class Page:
         self._generation += 1
 
         self.script_errors = []
+        self.console_messages = []
 
         self._execute_pending_scripts()
         self._finish_document_loading()
@@ -724,6 +733,63 @@ class Page:
         self._drain_runtime(timeout)
         self._execute_pending_scripts()
         self._follow_queued_navigation()
+
+    def _wait_until(
+        self,
+        predicate: Callable[[], Optional[T]],
+        timeout: float,
+        timeout_message: str,
+    ) -> T:
+        """Advance the page event loop timer-by-timer until ``predicate`` returns a truthy value."""
+        if timeout < 0:
+            raise ValueError("timeout must be non-negative")
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        if self._context_instance is None:
+            raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            result = predicate()
+            if result:
+                return result
+
+            scripts = self._drain_runtime(0.0)
+            self._execute_pending_scripts(prefetched_scripts=scripts)
+            self._follow_queued_navigation()
+
+            result = predicate()
+            if result:
+                return result
+
+            if self._timer_bridge is None:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            delay_ms = self._timer_bridge.milliseconds_until_next_timer()
+            if delay_ms is None:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            if time.monotonic() + delay_ms / 1000.0 > deadline:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+
+    def wait_for_selector(self, selector: str, timeout: float = 5.0) -> Element:
+        """Wait up to ``timeout`` seconds for an element matching ``selector`` to appear."""
+        return self._wait_until(
+            lambda: self.query_selector(selector),
+            timeout=timeout,
+            timeout_message=f"Timed out after {timeout}s waiting for selector {selector!r}",
+        )
+
+    def wait_for_function(self, js_expression: str, timeout: float = 5.0) -> Any:
+        """Wait up to ``timeout`` seconds for ``js_expression`` to evaluate to a truthy value."""
+        return self._wait_until(
+            lambda: self._context.eval(js_expression),
+            timeout=timeout,
+            timeout_message=f"Timed out after {timeout}s waiting for js expression: {js_expression[:500]!r}...",
+        )
 
     def eval(self, js_code: str) -> Any:
         """Alias for :meth:`evaluate`, retained for a concise interactive API."""

@@ -8,6 +8,10 @@
  */
 
 import {
+  clearConsoleMessages,
+  takeConsoleMessages,
+} from "./browser_apis.ts";
+import {
   configureNavigatorLanguages,
   getDocumentScripts,
   hasDocument,
@@ -74,6 +78,7 @@ interface PageInitOptions {
 }
 
 function initPageBridges(options: PageInitOptions = {}): void {
+  clearConsoleMessages();
   installCookieBridge(options.cookieString ?? "");
   installNavigationBridge();
   installHistoryBridge();
@@ -97,6 +102,7 @@ function pollPageState(): Record<string, unknown> {
     dueTimers: takeDueTimers(),
     nextTimerDelay: nextTimerDelay(),
     navigations: takePendingNavigations(),
+    consoleMessages: takeConsoleMessages(),
     hasDocument: docLoaded,
     scripts: docLoaded ? getDocumentScripts() : [],
   };
@@ -176,6 +182,9 @@ const rpcHandlers: Record<string, RpcHandler> = {
   "storage.takeLocalOps": () => takeLocalStorageOperations(),
   "storage.installSession": (entries) => installSessionStorage(entries as [string, string][]),
   "storage.takeSessionOps": () => takeSessionStorageOperations(),
+
+  // Console
+  "console.takeMessages": () => takeConsoleMessages(),
 };
 
 interface EvalRequest {
