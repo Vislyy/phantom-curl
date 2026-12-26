@@ -48,6 +48,7 @@ __all__ = [
     "BridgeError",
     "InterceptorError",
     "EventLoopError",
+    "WaitTimeoutError",
     "StealthError",
     "FingerprintInjectionError",
     "CaptchaError",
@@ -260,6 +261,21 @@ class EventLoopError(BridgeError):
     (setTimeout/setInterval) or the microtask queue (Promise) inside
     the Deno environment.
     """
+
+class WaitTimeoutError(EventLoopError):
+    """
+    Raised when a page wait condition (e.g. ``wait_for_selector`` or
+    ``wait_for_function``) is not satisfied before its timeout expires
+    or the page becomes idle with no pending timers.
+
+    Attributes:
+        timeout: The timeout value (in seconds) that was configured.
+    """
+
+    def __init__(self, message: str, timeout: Optional[float] = None) -> None:
+        self.timeout = timeout
+        super().__init__(message)
+
 
 class StealthError(PhantomError):
     """
