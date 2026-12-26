@@ -27,9 +27,14 @@ class DenoContext:
     Wraps a sandboxed Deno subprocess communicating via JSON over stdin/stdout.
 
     Key design properties:
-    - Runs Deno with zero runtime permissions (`--no-prompt`, no `--allow-*`)
-      so untrusted page JavaScript cannot access the filesystem, environment,
-      subprocesses, or raw network sockets.
+    - Runs Deno with `--no-prompt`, `--no-lock`, and read access restricted to
+      the bundled `deno_runtime` directory (needed to spawn `worker.ts`), plus
+      an optional `--allow-import=<host:port>` for the page's local module
+      proxy. Untrusted page JavaScript has no filesystem, environment,
+      subprocess, or `--allow-net` permissions, and `globalThis.Deno` is removed
+      inside each Web Worker isolate.
+    - Supports `reset()` to swap to a clean V8 Web Worker isolate (optionally
+      pre-warmed via `warm_standby=True`) without spawning a new OS process.
     - Reads `stdout` and `stderr` in background daemon threads so:
       1. `stderr` never fills the OS pipe buffer and deadlocks the child process.
       2. IPC calls enforce a real cross-platform timeout via `queue.Queue.get`.
@@ -358,9 +363,11 @@ class DenoContext:
                     pass
 
     def __enter__(self) -> DenoContext:
+        """Enter the context manager and return this DenoContext."""
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the Deno subprocess when exiting the context manager."""
         self.close()
 
     def __del__(self) -> None:
