@@ -1549,6 +1549,172 @@ def test_page_click_does_not_submit_prevented_post_form(phantom_client, http_ser
     assert page.body.get_attribute("prevented-post-ran") == "yes"
 
 
+def test_page_fetch_follows_redirects_by_default_and_handles_modes(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        fetch('/api/redirect/start')
+            .then((res) => res.json().then((data) => {
+                document.body.setAttribute('follow-result', JSON.stringify({
+                    status: res.status,
+                    url: res.url,
+                    redirected: res.redirected,
+                    data,
+                }));
+            }));
+
+        fetch('/api/redirect/start', { redirect: 'manual' })
+            .then((res) => {
+                document.body.setAttribute('manual-result', JSON.stringify({
+                    status: res.status,
+                    redirected: res.redirected,
+                    location: res.headers.get('location'),
+                }));
+            });
+
+        fetch('/api/redirect/start', { redirect: 'error' })
+            .catch((err) => {
+                document.body.setAttribute('error-result', err.message);
+            });
+
+        fetch('/api/redirect/start', { redirect: 'invalid-mode' })
+            .catch((err) => {
+                document.body.setAttribute('invalid-result', err.message);
+            });
+        """
+    )
+
+    follow = json.loads(page.eval("document.body.getAttribute('follow-result')"))
+    assert follow["status"] == 200
+    assert follow["url"] == f"{http_server}/api/redirect/target"
+    assert follow["redirected"] is True
+    assert follow["data"]["method"] == "GET"
+    assert follow["data"]["hop_cookie"] == "from-redirect"
+
+    manual = json.loads(page.eval("document.body.getAttribute('manual-result')"))
+    assert manual["status"] == 302
+    assert manual["redirected"] is False
+    assert manual["location"] == "target"
+
+    assert "redirect mode is 'error'" in page.eval("document.body.getAttribute('error-result')")
+    assert "Unsupported fetch redirect mode" in page.eval("document.body.getAttribute('invalid-result')")
+
+
+def test_page_fetch_redirect_method_and_body_semantics(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        fetch('/api/redirect/post-302', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{"a":1}',
+        })
+            .then((res) => res.json())
+            .then((data) => document.body.setAttribute('post-302', JSON.stringify(data)));
+
+        fetch('/api/redirect/post-303', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{"a":2}',
+        })
+            .then((res) => res.json())
+            .then((data) => document.body.setAttribute('post-303', JSON.stringify(data)));
+
+        fetch('/api/redirect/post-307', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{"a":3}',
+        })
+            .then((res) => res.json())
+            .then((data) => document.body.setAttribute('post-307', JSON.stringify(data)));
+        """
+    )
+
+    post_302 = json.loads(page.eval("document.body.getAttribute('post-302')"))
+    assert post_302["method"] == "GET"
+    assert post_302["content_type"] is None
+
+    post_303 = json.loads(page.eval("document.body.getAttribute('post-303')"))
+    assert post_303["method"] == "GET"
+    assert post_303["content_type"] is None
+
+    post_307 = json.loads(page.eval("document.body.getAttribute('post-307')"))
+    assert post_307["method"] == "POST"
+    assert post_307["body"] == '{"a":3}'
+    assert post_307["content_type"] == "application/json"
+
+
+def test_page_fetch_redirect_enforces_origin_policy_strips_auth_and_caps_loops(
+    http_server: str, cross_origin_server: str
+) -> None:
+    # Blocked cross-origin redirect and redirect loop under default same-origin policy.
+    with PhantomClient() as client:
+        page = client.new_page(f"{http_server}/page/")
+        page.eval(
+            f"""
+            fetch('/api/redirect/to?url=' + encodeURIComponent('{cross_origin_server}/api/redirect/target'))
+                .catch((err) => document.body.setAttribute('blocked-cross', err.message));
+
+            fetch('/api/redirect/loop')
+                .catch((err) => document.body.setAttribute('loop-err', err.message));
+            """
+        )
+
+        assert "same-origin" in page.eval("document.body.getAttribute('blocked-cross')")
+        assert "maximum fetch redirect count" in page.eval("document.body.getAttribute('loop-err')")
+
+    # Allowed cross-origin redirect succeeds, but strips Authorization header across origins.
+    with PhantomClient(origin_policy=OriginPolicy(allowed_origins={cross_origin_server})) as client:
+        page = client.new_page(f"{http_server}/page/")
+        page.eval(
+            f"""
+            fetch('/api/redirect/to?url=' + encodeURIComponent('{cross_origin_server}/api/redirect/target'), {{
+                headers: {{ Authorization: 'Bearer top-secret' }},
+            }})
+                .then((res) => res.json().then((data) => {{
+                    document.body.setAttribute('allowed-cross', JSON.stringify({{
+                        url: res.url,
+                        redirected: res.redirected,
+                        authorization: data.authorization,
+                    }}));
+                }}));
+            """
+        )
+
+        allowed = json.loads(page.eval("document.body.getAttribute('allowed-cross')"))
+        assert allowed["url"] == f"{cross_origin_server}/api/redirect/target"
+        assert allowed["redirected"] is True
+        assert allowed["authorization"] is None
+
+
+def test_page_xhr_follows_redirects_and_updates_response_url(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        const xhr = new XMLHttpRequest();
+        xhr.onload = function () {
+            document.body.setAttribute('xhr-redirect', JSON.stringify({
+                status: xhr.status,
+                responseURL: xhr.responseURL,
+                body: JSON.parse(xhr.responseText),
+            }));
+        };
+        xhr.open('GET', '/api/redirect/start');
+        xhr.send();
+        """
+    )
+
+    result = json.loads(page.eval("document.body.getAttribute('xhr-redirect')"))
+    assert result["status"] == 200
+    assert result["responseURL"] == f"{http_server}/api/redirect/target"
+    assert result["body"]["hop_cookie"] == "from-redirect"
+
+
+
 
 
 

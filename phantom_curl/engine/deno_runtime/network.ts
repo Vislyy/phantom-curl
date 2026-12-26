@@ -12,6 +12,7 @@ export interface QueuedRequest {
   method: string;
   headers: Record<string, string>;
   body: unknown;
+  redirect?: string;
 }
 
 export interface CompletedNetworkResult {
@@ -19,6 +20,7 @@ export interface CompletedNetworkResult {
   ok?: boolean;
   status?: number;
   url?: string;
+  redirected?: boolean;
   headers?: Record<string, string>;
   text?: string;
 }
@@ -27,6 +29,7 @@ interface FetchResponseFacade {
   ok: boolean;
   status: number;
   url: string;
+  redirected: boolean;
   headers: Headers;
   text: () => Promise<string>;
   json: () => Promise<unknown>;
@@ -142,6 +145,11 @@ export function installFetchBridge(): void {
 
       const id = ++nextFetchId;
       const method = options.method === undefined ? "GET" : String(options.method);
+      const redirect = options.redirect === undefined ? "follow" : String(options.redirect);
+      if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") {
+        reject(new TypeError(`Unsupported fetch redirect mode: ${redirect}`));
+        return;
+      }
       const rawHeaders = options.headers === undefined ? {} : options.headers;
       const headers = serializeFetchHeaders(rawHeaders);
       const rawBody = options.body === undefined ? null : options.body;
@@ -173,6 +181,7 @@ export function installFetchBridge(): void {
         method,
         headers: requestHeaders,
         body,
+        redirect,
       });
 
       if (signal !== null) {
@@ -206,6 +215,7 @@ export function completeFetch(id: number, result: CompletedNetworkResult): void 
     ok: Boolean(result.ok),
     status: result.status ?? 0,
     url: result.url ?? "",
+    redirected: Boolean(result.redirected),
     headers: new Headers(result.headers ?? {}),
     text: () => Promise.resolve(body),
     json: () => {
