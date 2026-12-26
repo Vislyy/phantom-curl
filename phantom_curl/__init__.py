@@ -20,6 +20,7 @@ from phantom_curl.models import (
     RetryConfig,
     StealthConfig,
     StorageState,
+    ConsoleMessage,
 )
 from phantom_curl.page import Page
 from phantom_curl.element import Element
@@ -34,6 +35,7 @@ __all__ = [
     "Response",
     "Element",
     "RetryConfig",
+    "ConsoleMessage",
     "StealthConfig",
     "StorageState",
     "PhantomError",

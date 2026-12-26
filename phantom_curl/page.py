@@ -32,7 +32,7 @@ from phantom_curl.bridge.module_server import ModuleLoader, ModuleProxyServer
 from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.engine.dom_builder import DOMBuilder
 from phantom_curl.element import Element
-from phantom_curl.models import OriginPolicy, Response
+from phantom_curl.models import OriginPolicy, Response, ConsoleMessage
 from phantom_curl.exceptions import InterceptorError, JSRuntimeError, WaitTimeoutError
 from phantom_curl.network.session import NetworkSession
 from phantom_curl.utils.request_builder import build_request_options
@@ -104,6 +104,7 @@ class Page:
 
         self.response: Optional[Response] = None
         self.script_errors: list[Exception] = []
+        self.console_messages: list[ConsoleMessage] = []
 
         self.url: Optional[str] = None
         self.origin: str = ""
@@ -247,7 +248,6 @@ class Page:
         self._executed_scripts_ids = set()
         self._pending_navigations = []
 
-
     def _install_fetch_bridge(self) -> None:
         """Expose the supported asynchronous fetch subset to page scripts."""
         if self.url is None:
@@ -334,6 +334,10 @@ class Page:
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
         self._context.call("cookies.replace", cookie_string)
+
+    def _process_js_logs(self, console_logs: list[Any]) -> None:
+        for log in console_logs:
+            self.console_messages.append(ConsoleMessage(log["level"], log["text"]))
 
     def _process_fetches(self, pending) -> bool:
         """Send queued fetch requests and report whether the queue contained work."""
@@ -470,11 +474,13 @@ class Page:
                 self._pending_navigations.extend(state["navigations"])
             if state["cookieWrites"]:
                 self._apply_cookie_writes(state["cookieWrites"])
+            if state["consoleMessages"]:
+                self._process_js_logs(state["consoleMessages"])
 
             processed_network = self._process_fetches(state["fetches"])
             processed_network = self._process_xhrs(state["xhrs"]) or processed_network
             if processed_network:
-                continue
+                continue 
 
             if state["dueTimers"]:
                 for timer_id in state["dueTimers"]:
@@ -652,6 +658,7 @@ class Page:
         self._generation += 1
 
         self.script_errors = []
+        self.console_messages = []
 
         self._execute_pending_scripts()
         self._finish_document_loading()

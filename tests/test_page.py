@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from phantom_curl import OriginPolicy, PhantomClient, StealthConfig, WaitTimeoutError
+from phantom_curl import ConsoleMessage, OriginPolicy, PhantomClient, StealthConfig, WaitTimeoutError
 from phantom_curl.models import StorageState
 from phantom_curl.exceptions import JSRuntimeError
 
@@ -1474,6 +1474,34 @@ def test_page_request_animation_frame_and_cancel_animation_frame(phantom_client,
     assert rendered.text == "frame-ok"
     assert page.body is not None
     assert page.body.get_attribute("raf-cancelled") is None
+
+
+def test_page_captures_console_messages_and_resets_on_navigation(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        console.log("hello", 42, { ok: true });
+        console.info("info-msg");
+        console.warn("warn-msg");
+        console.error("err-msg", new Error("boom"));
+        console.debug("debug-msg");
+        setTimeout(() => console.log("from-timer"), 15);
+        """
+    )
+    page.run_event_loop(timeout=0.5)
+
+    assert page.console_messages == [
+        ConsoleMessage(log_level="log", text='hello 42 {"ok":true}'),
+        ConsoleMessage(log_level="info", text="info-msg"),
+        ConsoleMessage(log_level="warn", text="warn-msg"),
+        ConsoleMessage(log_level="error", text="err-msg Error: boom"),
+        ConsoleMessage(log_level="debug", text="debug-msg"),
+        ConsoleMessage(log_level="log", text="from-timer"),
+    ]
+
+    page.goto(f"{http_server}/cookies")
+    assert page.console_messages == []
+
 
 
 
