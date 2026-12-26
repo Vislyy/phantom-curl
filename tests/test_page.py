@@ -1452,3 +1452,28 @@ def test_wait_for_function_waits_for_truthy_value_and_times_out(phantom_client, 
     assert exc_info.value.timeout == 1.0
 
 
+def test_page_request_animation_frame_and_cancel_animation_frame(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        const cancelled = requestAnimationFrame(() => {
+            document.body.setAttribute('raf-cancelled', 'yes');
+        });
+        cancelAnimationFrame(cancelled);
+
+        requestAnimationFrame((ts) => {
+            const el = document.createElement('div');
+            el.id = 'raf-rendered';
+            el.textContent = typeof ts === 'number' && ts >= 0 ? 'frame-ok' : 'bad-ts';
+            document.body.appendChild(el);
+        });
+        """
+    )
+
+    rendered = page.wait_for_selector("#raf-rendered", timeout=1.0)
+    assert rendered.text == "frame-ok"
+    assert page.body is not None
+    assert page.body.get_attribute("raf-cancelled") is None
+
+
+
