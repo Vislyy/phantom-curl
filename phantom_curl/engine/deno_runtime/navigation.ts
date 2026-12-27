@@ -106,6 +106,10 @@ export function installNavigationBridge(): void {
   locationObject.replace = function (value: unknown): void {
     locationObject.href = String(value);
   };
+
+  (locationObject as unknown as Record<string, unknown>).reload = function (): void {
+    pendingNavigations.push({ url: currentHref, method: "GET" });
+  };
 }
 
 export function queueNavigation(entry: PendingNavigation): void {

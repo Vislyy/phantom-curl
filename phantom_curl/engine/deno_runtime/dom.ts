@@ -100,6 +100,9 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "getComputedStyle",
   "IntersectionObserver",
   "ResizeObserver",
+  "MediaStream",
+  "Audio",
+  "HTMLDialogElement",
   "XMLSerializer",
   "CSS",
   "NodeFilter",
@@ -220,8 +223,24 @@ export function serializeDocument(): string {
   return `${doctype}${doc.documentElement.outerHTML}`;
 }
 
+function escapeHtmlText(text: string): string {
+  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
 export function initDOM(html: string, url: string, referrer?: string | null): void {
-  const parsed = parseHTML(html, { url });
+  let parsed = parseHTML(html, { url });
+  const rootTag = String(
+    (parsed.document?.documentElement as { tagName?: string } | null | undefined)?.tagName ?? "",
+  ).toUpperCase();
+  if (rootTag !== "HTML") {
+    const trimmed = html.trimStart();
+    const wrappedHtml = trimmed.startsWith("<")
+      ? `<html><head></head><body>${html}</body></html>`
+      : html.length > 0
+      ? `<html><head></head><body><pre>${escapeHtmlText(html)}</pre></body></html>`
+      : "<html><head></head><body></body></html>";
+    parsed = parseHTML(wrappedHtml, { url });
+  }
   const document = parsed.document as unknown as PhantomDocument;
   const rawWindow = parsed.window as unknown as Record<string, unknown>;
 
@@ -256,6 +275,29 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
     document.URL = url;
   }
   document.referrer = referrer || "";
+
+  const docRecord = document as unknown as Record<string, unknown>;
+  if (!docRecord.implementation) {
+    docRecord.implementation = {
+      createHTMLDocument(title?: string): unknown {
+        const safeTitle = title === undefined ? "" : escapeHtmlText(String(title));
+        const subHtml = `<!DOCTYPE html><html><head><title>${safeTitle}</title></head><body></body></html>`;
+        const subDoc = parseHTML(subHtml, { url }).document as unknown as Record<string, unknown>;
+        subDoc.implementation = docRecord.implementation;
+        return subDoc;
+      },
+      createDocument(_ns?: string | null, qualifiedName?: string | null): unknown {
+        const root = qualifiedName ? `<${qualifiedName}></${qualifiedName}>` : "";
+        return parseHTML(`<!DOCTYPE html><html><head></head><body>${root}</body></html>`, { url }).document;
+      },
+      createDocumentType(name: string): unknown {
+        return { name: String(name), publicId: "", systemId: "", toString: () => `<!DOCTYPE ${name}>` };
+      },
+      hasFeature(): boolean {
+        return true;
+      },
+    };
+  }
 
   installDocumentWrite(document);
 

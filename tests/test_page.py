@@ -1714,6 +1714,90 @@ def test_page_xhr_follows_redirects_and_updates_response_url(
     assert result["body"]["hop_cookie"] == "from-redirect"
 
 
+def test_page_ignores_rejected_document_cookie_domain_writes(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        document.cookie = "rejected=1; domain=unrelated.example; path=/";
+        document.cookie = "accepted=yes; path=/";
+        """
+    )
+
+    cookie_str = page.eval("document.cookie")
+    assert "accepted=yes" in cookie_str
+    assert "rejected=1" not in cookie_str
+
+
+def test_page_records_timer_callback_errors_without_crashing(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        setTimeout(() => { throw new Error("boom-from-timer"); }, 10);
+        setTimeout(() => {
+            const el = document.createElement("div");
+            el.id = "after-bad-timer";
+            el.textContent = "still-alive";
+            document.body.appendChild(el);
+        }, 25);
+        """
+    )
+
+    el = page.wait_for_selector("#after-bad-timer", timeout=2.0)
+    assert el.text == "still-alive"
+    assert any("boom-from-timer" in str(err) for err in page.script_errors)
+
+
+def test_page_hash_only_anchor_click_updates_hash_without_reloading(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        window.survivedHashClick = true;
+        const link = document.createElement("a");
+        link.id = "hash-only";
+        link.setAttribute("href", "#section-2");
+        document.body.appendChild(link);
+        """
+    )
+
+    link = page.query_selector("#hash-only")
+    assert link is not None
+    link.click()
+
+    assert page.eval("window.survivedHashClick") is True
+    assert page.eval("location.hash") == "#section-2"
+
+
+def test_page_dispatches_load_and_error_events_for_dynamic_external_scripts(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        const okScript = document.createElement("script");
+        okScript.src = "/static/external.js";
+        okScript.onload = () => {
+            document.body.setAttribute("dynamic-script-loaded", "yes");
+        };
+        document.head.appendChild(okScript);
+        """
+    )
+
+    assert page.body is not None
+    assert page.body.get_attribute("dynamic-script-loaded") == "yes"
+
+
+def test_page_location_reload_reloads_current_url(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval("window.beforeReload = true; window.location.reload();")
+
+    assert page.url == f"{http_server}/page/"
+    assert page.eval("typeof window.beforeReload") == "undefined"
+
+
+
+
 
 
 

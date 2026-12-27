@@ -298,4 +298,100 @@ def test_dom_observers_scroll_css_and_dialogs():
         assert ctx.eval("[window.scrollX, window.scrollY]") == [0, 0]
 
 
+def test_dom_wraps_non_html_and_fragment_documents():
+    """Test that plain-text/JSON, fragment, and empty documents always expose documentElement and body."""
+    with DenoContext() as ctx:
+        ctx.init_dom('{"ok": true, "tag": "<a>"}', "https://example.com/api")
+        assert ctx.eval("document.body.textContent") == '{"ok": true, "tag": "<a>"}'
+        assert "<pre>" in ctx.call("dom.serialize")
+
+        ctx.init_dom("<div id='frag'>fragment</div>", "https://example.com/frag")
+        assert ctx.eval("document.querySelector('#frag').textContent") == "fragment"
+        assert 'id="frag"' in ctx.call("dom.serialize")
+
+        ctx.init_dom("", "https://example.com/empty")
+        assert ctx.eval("document.body.textContent") == ""
+        assert "<html" in ctx.call("dom.serialize")
+
+
+def test_dom_exposes_performance_timing_and_jquery_compatible_methods():
+    """Test performance.timing/navigation, getElementsByTagName('*'), and native toString() markers."""
+    with DenoContext() as ctx:
+        ctx.init_dom("<!DOCTYPE html><html><body><div class='a'><span>x</span></div></body></html>", "https://example.com")
+
+        result = ctx.eval(
+            """
+            (() => ({
+                navStart: performance.timing.navigationStart,
+                navType: performance.navigation.type,
+                starCount: document.getElementsByTagName('*').length,
+                qsaNative: /\\[native code\\]/.test(String(document.querySelectorAll)),
+                byClassNative: /\\[native code\\]/.test(String(document.getElementsByClassName)),
+                byTagNative: /\\[native code\\]/.test(String(document.getElementsByTagName)),
+            }))()
+            """
+        )
+
+        assert isinstance(result["navStart"], (int, float)) and result["navStart"] > 0
+        assert result["navType"] == 0
+        assert result["starCount"] >= 4
+        assert result["qsaNative"] is True
+        assert result["byClassNative"] is True
+        assert result["byTagNative"] is True
+
+
+def test_dom_anchor_url_properties_implementation_and_media_shims():
+    """Test HTMLAnchorElement URL parsing (Axios), document.implementation, innerText setter, and MediaStream/Audio."""
+    with DenoContext() as ctx:
+        ctx.init_dom("<!DOCTYPE html><html><body><div id='box'>old</div></body></html>", "https://example.com/app/")
+
+        result = ctx.eval(
+            """
+            (() => {
+                const a = document.createElement('a');
+                a.setAttribute('href', '../api/items?page=2#top');
+
+                const subDoc = document.implementation.createHTMLDocument('Sub');
+                const box = document.getElementById('box');
+                box.innerText = 'updated';
+
+                const stream = new MediaStream();
+                const audio = new Audio('/ping.mp3');
+
+                return {
+                    href: a.href,
+                    origin: a.origin,
+                    protocol: a.protocol,
+                    host: a.host,
+                    hostname: a.hostname,
+                    pathname: a.pathname,
+                    search: a.search,
+                    hash: a.hash,
+                    subTitle: subDoc.querySelector('title').textContent,
+                    boxText: box.textContent,
+                    streamTracks: stream.getTracks(),
+                    audioSrc: audio.src,
+                    hasDialogCtor: typeof HTMLDialogElement === 'function',
+                };
+            })()
+            """
+        )
+
+        assert result["href"] == "https://example.com/api/items?page=2#top"
+        assert result["origin"] == "https://example.com"
+        assert result["protocol"] == "https:"
+        assert result["host"] == "example.com"
+        assert result["hostname"] == "example.com"
+        assert result["pathname"] == "/api/items"
+        assert result["search"] == "?page=2"
+        assert result["hash"] == "#top"
+        assert result["subTitle"] == "Sub"
+        assert result["boxText"] == "updated"
+        assert result["streamTracks"] == []
+        assert result["audioSrc"] == "/ping.mp3"
+        assert result["hasDialogCtor"] is True
+
+
+
+
 

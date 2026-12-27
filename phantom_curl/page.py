@@ -330,7 +330,12 @@ class Page:
         for cookie_string in writes:
             if not isinstance(cookie_string, str):
                 raise InterceptorError("cookie bridge received invalid cookie data")
-            self._session.cookies.set_document_cookie(cookie_string, self.url)
+            try:
+                self._session.cookies.set_document_cookie(cookie_string, self.url)
+            except ValueError as error:
+                # Per RFC 6265, browsers silently ignore document.cookie writes
+                # whose domain/path/format does not match the current host.
+                logger.debug("Ignored rejected document.cookie write on %s: %s", self.url, error)
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
         self._context.call("cookies.replace", cookie_string)
@@ -496,7 +501,13 @@ class Page:
 
             if state["dueTimers"]:
                 for timer_id in state["dueTimers"]:
-                    self._context.call("timers.run", int(timer_id))
+                    try:
+                        self._context.call("timers.run", int(timer_id))
+                    except JSRuntimeError as error:
+                        if not self._context.is_alive:
+                            raise
+                        logger.warning("Timer callback failed on %s: %s", self.url, error)
+                        self.script_errors.append(error)
                 continue
 
             delay = state["nextTimerDelay"]
@@ -560,9 +571,15 @@ class Page:
             if entry["code_type"] == "module":
                 try:
                     self._execute_module_script(entry)
+                    if entry["script_type"] == "external":
+                        self._context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
+                        self._drain_runtime()
                 except Exception as e:
                     logger.warning("Module script execution failed on %s: %s", url, e)
                     self.script_errors.append(e)
+                    if entry["script_type"] == "external":
+                        self._context.call("element.dispatchEvent", entry["node_id"], "error", False, False)
+                        self._drain_runtime()
 
             elif entry["script_type"] == "inline":
                 try:
@@ -582,6 +599,7 @@ class Page:
                     )
                     script_response = self._session.request(script_options)
                     self._context.eval(script_response.text)
+                    self._context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
                     self._drain_runtime()
                 except JSRuntimeError as error:
                     script_error = JSRuntimeError(
@@ -594,12 +612,16 @@ class Page:
                         script_url, url, script_error,
                     )
                     self.script_errors.append(script_error)
+                    self._context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
+                    self._drain_runtime()
                 except Exception as e:
                     logger.warning(
                         "External script fetch/execution failed on %s (from %s): %s",
                         script_url, url, e,
                     )
                     self.script_errors.append(e)
+                    self._context.call("element.dispatchEvent", entry["node_id"], "error", False, False)
+                    self._drain_runtime()
         finally:
             self._context.call("dom.setCurrentScript", None, False)
 

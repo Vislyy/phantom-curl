@@ -256,7 +256,22 @@ export function clickElement(handleId: string): void {
     if (target && target.toLowerCase() !== "_self") {
       return;
     }
-    locationObj.href = anchor.getAttribute("href") || "";
+    const hrefAttr = anchor.getAttribute("href") || "";
+    try {
+      const current = new URL(locationObj.href);
+      const next = new URL(hrefAttr, locationObj.href);
+      const sameDoc =
+        current.origin === next.origin &&
+        current.pathname === next.pathname &&
+        current.search === next.search;
+      if (sameDoc && hrefAttr.includes("#")) {
+        (locationObj as unknown as { hash: string }).hash = next.hash;
+        return;
+      }
+    } catch {
+      // Fall through to standard location.href assignment.
+    }
+    locationObj.href = hrefAttr;
     return;
   }
 

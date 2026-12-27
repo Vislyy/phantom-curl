@@ -449,6 +449,49 @@ class PhantomResizeObserver {
   }
 }
 
+class PhantomMediaStream {
+  readonly id = "phantom-media-stream";
+  readonly active = false;
+  getTracks(): unknown[] {
+    return [];
+  }
+  getAudioTracks(): unknown[] {
+    return [];
+  }
+  getVideoTracks(): unknown[] {
+    return [];
+  }
+  addTrack(): void {}
+  removeTrack(): void {}
+  clone(): PhantomMediaStream {
+    return new PhantomMediaStream();
+  }
+}
+
+class PhantomAudio {
+  src = "";
+  volume = 1;
+  muted = false;
+  paused = true;
+  currentTime = 0;
+  duration = NaN;
+  constructor(src?: string) {
+    if (src !== undefined) {
+      this.src = String(src);
+    }
+  }
+  play(): Promise<void> {
+    this.paused = false;
+    return Promise.resolve();
+  }
+  pause(): void {
+    this.paused = true;
+  }
+  load(): void {}
+  addEventListener(): void {}
+  removeEventListener(): void {}
+}
+
 class PhantomXMLSerializer {
   serializeToString(node: unknown): string {
     if (!node || typeof node !== "object") {
@@ -610,13 +653,74 @@ export function resetScrollPosition(): void {
   currentScrollY = 0;
 }
 
+function installPerformanceTiming(): void {
+  const g = globalThis as Record<string, unknown>;
+  const perf = g.performance as Record<string, unknown> | undefined;
+  if (!perf) {
+    return;
+  }
+
+  const originMs = typeof perf.timeOrigin === "number" && Number.isFinite(perf.timeOrigin)
+    ? Math.floor(perf.timeOrigin)
+    : Date.now();
+
+  if (!("timing" in perf)) {
+    const timing = {
+      navigationStart: originMs,
+      unloadEventStart: 0,
+      unloadEventEnd: 0,
+      redirectStart: 0,
+      redirectEnd: 0,
+      fetchStart: originMs,
+      domainLookupStart: originMs,
+      domainLookupEnd: originMs,
+      connectStart: originMs,
+      connectEnd: originMs,
+      secureConnectionStart: 0,
+      requestStart: originMs,
+      responseStart: originMs,
+      responseEnd: originMs,
+      domLoading: originMs,
+      domInteractive: originMs,
+      domContentLoadedEventStart: originMs,
+      domContentLoadedEventEnd: originMs,
+      domComplete: originMs,
+      loadEventStart: originMs,
+      loadEventEnd: originMs,
+    };
+    Object.defineProperty(perf, "timing", {
+      value: timing,
+      configurable: true,
+      enumerable: true,
+    });
+  }
+
+  if (!("navigation" in perf)) {
+    Object.defineProperty(perf, "navigation", {
+      value: {
+        type: 0,
+        redirectCount: 0,
+        TYPE_NAVIGATE: 0,
+        TYPE_RELOAD: 1,
+        TYPE_BACK_FORWARD: 2,
+        TYPE_RESERVED: 255,
+      },
+      configurable: true,
+      enumerable: true,
+    });
+  }
+}
+
 export function installBrowserApis(): void {
   const g = globalThis as Record<string, unknown>;
+  installPerformanceTiming();
 
   g.matchMedia = createMatchMedia;
   g.getComputedStyle = createComputedStyle;
   g.IntersectionObserver = PhantomIntersectionObserver;
   g.ResizeObserver = PhantomResizeObserver;
+  g.MediaStream = PhantomMediaStream;
+  g.Audio = PhantomAudio;
   g.XMLSerializer = PhantomXMLSerializer;
   g.CSS = CSS_API;
   g.NodeFilter = NODE_FILTER;
@@ -660,6 +764,130 @@ export function installBrowserApis(): void {
   defineScrollGetter("pageYOffset", () => currentScrollY);
 }
 
+function patchLinkedomDomMethods(rawWindow: Record<string, unknown>): void {
+  const nativeMethodNames = [
+    "querySelector",
+    "querySelectorAll",
+    "getElementsByClassName",
+    "getElementsByTagName",
+    "getElementById",
+    "matches",
+    "compareDocumentPosition",
+    "contains",
+  ];
+
+  const protoOwners = [rawWindow.Document, rawWindow.Element, rawWindow.HTMLElement];
+  const seenProtos = new Set<object>();
+
+  for (const ctor of protoOwners) {
+    let proto = (ctor as { prototype?: object } | undefined)?.prototype;
+    while (proto && proto !== Object.prototype && !seenProtos.has(proto)) {
+      seenProtos.add(proto);
+      const record = proto as Record<string, unknown>;
+
+      // Fix Linkedom's getElementsByTagName("*") returning empty NodeList.
+      const origGetByTag = record.getElementsByTagName;
+      if (
+        Object.prototype.hasOwnProperty.call(proto, "getElementsByTagName") &&
+        typeof origGetByTag === "function"
+      ) {
+        const patched = function (this: { querySelectorAll?: (s: string) => unknown }, tag: string) {
+          if (tag === "*" && typeof this.querySelectorAll === "function") {
+            return this.querySelectorAll("*");
+          }
+          return (origGetByTag as (t: string) => unknown).call(this, tag);
+        };
+        Object.defineProperty(patched, "toString", {
+          value: () => "function getElementsByTagName() { [native code] }",
+          configurable: true,
+        });
+        record.getElementsByTagName = patched;
+      }
+
+      // Ensure libraries like jQuery/Sizzle recognize Linkedom DOM methods as native.
+      for (const name of nativeMethodNames) {
+        if (!Object.prototype.hasOwnProperty.call(proto, name)) {
+          continue;
+        }
+        const fn = record[name];
+        if (typeof fn === "function") {
+          Object.defineProperty(fn, "toString", {
+            value: () => `function ${name}() { [native code] }`,
+            configurable: true,
+          });
+        }
+      }
+
+      proto = Object.getPrototypeOf(proto);
+    }
+  }
+}
+
+function patchAnchorUrlProperties(rawWindow: Record<string, unknown>): void {
+  const anchorCtor = rawWindow.HTMLAnchorElement as { prototype?: Record<string, unknown> } | undefined;
+  const proto = anchorCtor?.prototype;
+  if (!proto) {
+    return;
+  }
+
+  const resolveAnchorUrl = (anchor: {
+    getAttribute?(name: string): string | null;
+    ownerDocument?: { URL?: string } | null;
+  }): URL | null => {
+    const rawHref = typeof anchor.getAttribute === "function" ? anchor.getAttribute("href") : null;
+    if (rawHref === null) {
+      return null;
+    }
+    const base = anchor.ownerDocument?.URL ||
+      ((globalThis as Record<string, unknown>).location as { href?: string } | undefined)?.href ||
+      "about:blank";
+    try {
+      return new URL(rawHref, base);
+    } catch {
+      return null;
+    }
+  };
+
+  const urlParts: Array<"origin" | "protocol" | "host" | "hostname" | "port" | "pathname" | "search" | "hash"> = [
+    "origin",
+    "protocol",
+    "host",
+    "hostname",
+    "port",
+    "pathname",
+    "search",
+    "hash",
+  ];
+
+  Object.defineProperty(proto, "href", {
+    configurable: true,
+    enumerable: true,
+    get(this: { getAttribute?(name: string): string | null; ownerDocument?: { URL?: string } | null }): string {
+      const parsed = resolveAnchorUrl(this);
+      if (parsed) {
+        return parsed.href;
+      }
+      return typeof this.getAttribute === "function" ? (this.getAttribute("href") ?? "") : "";
+    },
+    set(this: { setAttribute?(name: string, value: string): void }, value: unknown): void {
+      if (typeof this.setAttribute === "function") {
+        this.setAttribute("href", String(value));
+      }
+    },
+  });
+
+  for (const part of urlParts) {
+    Object.defineProperty(proto, part, {
+      configurable: true,
+      enumerable: true,
+      get(this: { getAttribute?(name: string): string | null; ownerDocument?: { URL?: string } | null }): string {
+        const parsed = resolveAnchorUrl(this);
+        return parsed ? parsed[part] : "";
+      },
+    });
+  }
+}
+
 export function installDomGlobals(rawWindow: Record<string, unknown>): void {
   const g = globalThis as Record<string, unknown>;
 
@@ -670,8 +898,36 @@ export function installDomGlobals(rawWindow: Record<string, unknown>): void {
     }
   }
 
+  patchLinkedomDomMethods(rawWindow);
+  patchAnchorUrlProperties(rawWindow);
+
   const elementCtor = rawWindow.Element as { prototype?: Record<string, unknown> } | undefined;
   if (elementCtor?.prototype && typeof elementCtor.prototype.scrollIntoView !== "function") {
     elementCtor.prototype.scrollIntoView = function (): void {};
+  }
+
+  // Provide a writable `innerText` setter when Linkedom exposes only a getter.
+  const htmlElementCtor = rawWindow.HTMLElement as { prototype?: object } | undefined;
+  let innerTextOwner = htmlElementCtor?.prototype ?? null;
+  while (innerTextOwner && innerTextOwner !== Object.prototype) {
+    const desc = Object.getOwnPropertyDescriptor(innerTextOwner, "innerText");
+    if (desc) {
+      if (desc.get && !desc.set && desc.configurable !== false) {
+        Object.defineProperty(innerTextOwner, "innerText", {
+          configurable: true,
+          enumerable: desc.enumerable ?? true,
+          get: desc.get,
+          set(this: { textContent: string | null }, value: unknown): void {
+            this.textContent = value === null || value === undefined ? "" : String(value);
+          },
+        });
+      }
+      break;
+    }
+    innerTextOwner = Object.getPrototypeOf(innerTextOwner);
+  }
+
+  if (typeof g.HTMLDialogElement !== "function" && typeof rawWindow.HTMLElement === "function") {
+    g.HTMLDialogElement = rawWindow.HTMLElement;
   }
 }
