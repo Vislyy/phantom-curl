@@ -47,6 +47,7 @@ test.py
 page.html
 
 docs/environment-bridge-walkthrough.md
+docs/roadmap.md
 docs/learning/*.md
 
 MIGRATION_DETAILED.md
