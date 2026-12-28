@@ -277,6 +277,26 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   document.referrer = referrer || "";
 
   const docRecord = document as unknown as Record<string, unknown>;
+  Object.defineProperty(document, "baseURI", {
+    configurable: true,
+    enumerable: true,
+    get(): string {
+      const fallback = document.URL || url;
+      try {
+        const baseEl = document.querySelector("base[href]") as
+          | { getAttribute?(name: string): string | null }
+          | null;
+        const rawHref = baseEl?.getAttribute?.("href");
+        if (rawHref !== null && rawHref !== undefined) {
+          return new URL(rawHref, fallback).href;
+        }
+      } catch {
+        // Ignore invalid <base href> and fall back to document URL.
+      }
+      return fallback;
+    },
+  });
+
   if (!docRecord.implementation) {
     docRecord.implementation = {
       createHTMLDocument(title?: string): unknown {

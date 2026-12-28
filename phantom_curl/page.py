@@ -20,10 +20,14 @@ calling goto() again replaces the previously loaded document.
 
 from __future__ import annotations
 
+import html as html_lib
 import logging
+import os
+from pathlib import Path
+import re
 import time
 
-from typing import Any, Callable, ClassVar, FrozenSet, Optional, TypeVar
+from typing import Any, Callable, ClassVar, FrozenSet, Optional, TypeVar, Union
 from urllib.parse import urljoin, urlsplit
 
 from phantom_curl.bridge.interceptor import FetchInterceptor
@@ -718,6 +722,54 @@ class Page:
     def content(self) -> str:
         """Return the current serialized HTML document (alias for ``Page.html``)."""
         return self.html
+
+    def save_html(
+        self,
+        path: Union[str, os.PathLike[str]],
+        *,
+        inject_base: bool = True,
+        encoding: str = "utf-8",
+    ) -> Path:
+        """Save the current serialized HTML document to ``path``.
+
+        When ``inject_base`` is ``True`` (the default) and the page has a URL
+        without an existing ``<base>`` tag, a ``<base href="...">`` element is
+        inserted into ``<head>`` in the saved copy only (the live DOM is not
+        mutated) so relative CSS, image, and font URLs resolve properly when
+        opening the saved file in a browser.
+        """
+        markup = self.html
+        if inject_base and self.url:
+            existing_base = re.search(
+                r'(<base\b[^>]*?\bhref\s*=\s*)(["\'])([^"\']*)\2',
+                markup,
+                flags=re.IGNORECASE,
+            )
+            if existing_base is not None:
+                existing_href = html_lib.unescape(existing_base.group(3))
+                if not urlsplit(existing_href).scheme:
+                    resolved = html_lib.escape(urljoin(self.url, existing_href), quote=True)
+                    quote_char = existing_base.group(2)
+                    markup = (
+                        markup[: existing_base.start()]
+                        + f"{existing_base.group(1)}{quote_char}{resolved}{quote_char}"
+                        + markup[existing_base.end() :]
+                    )
+            elif not re.search(r"<base\b", markup, flags=re.IGNORECASE):
+                escaped_url = html_lib.escape(self.url, quote=True)
+                base_tag = f'<base href="{escaped_url}">'
+                updated, count = re.subn(
+                    r"(<head\b[^>]*>)",
+                    lambda match: f"{match.group(1)}{base_tag}",
+                    markup,
+                    count=1,
+                    flags=re.IGNORECASE,
+                )
+                markup = updated if count else f"{base_tag}\n{markup}"
+
+        target = Path(path)
+        target.write_text(markup, encoding=encoding)
+        return target
 
     def query_selector(self, selector: str) -> Optional[Element]:
         """

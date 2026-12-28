@@ -391,6 +391,19 @@ def test_dom_anchor_url_properties_implementation_and_media_shims():
         assert result["audioSrc"] == "/ping.mp3"
         assert result["hasDialogCtor"] is True
 
+        # document.baseURI resolves relative <base href="/"> against document.URL (needed by Angular).
+        ctx.init_dom(
+            '<!DOCTYPE html><html><head><base href="/"></head><body></body></html>',
+            "https://example.com/ua/catalog/",
+        )
+        assert ctx.eval("document.baseURI") == "https://example.com/"
+        ctx.init_dom(
+            "<!DOCTYPE html><html><head></head><body></body></html>",
+            "https://example.com/ua/catalog/",
+        )
+        assert ctx.eval("document.baseURI") == "https://example.com/ua/catalog/"
+
+
 
 
 

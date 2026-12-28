@@ -1,4 +1,6 @@
 import json
+from pathlib import Path
+import tempfile
 import time
 
 import pytest
@@ -1794,6 +1796,45 @@ def test_page_location_reload_reloads_current_url(phantom_client, http_server: s
 
     assert page.url == f"{http_server}/page/"
     assert page.eval("typeof window.beforeReload") == "undefined"
+
+
+def test_page_save_html_injects_base_without_mutating_dom(
+    phantom_client, http_server: str
+) -> None:
+    url = f"{http_server}/page/?a=1&b=2"
+    page = phantom_client.new_page(url)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        with_base_path = page.save_html(tmp_path / "with_base.html")
+        saved_with_base = with_base_path.read_text(encoding="utf-8")
+        expected_base = f'<base href="{http_server}/page/?a=1&amp;b=2">'
+        assert f"<head>{expected_base}" in saved_with_base
+        # The live DOM must remain untouched.
+        assert "<base" not in page.html
+
+        # Opting out of base injection writes the exact serialized HTML.
+        raw_path = page.save_html(tmp_path / "raw.html", inject_base=False)
+        assert raw_path.read_text(encoding="utf-8") == page.html
+
+        # If the document already has an absolute <base> tag, save_html preserves it.
+        page.eval(
+            'const b = document.createElement("base"); '
+            'b.setAttribute("href", "https://cdn.example/"); '
+            'document.head.prepend(b);'
+        )
+        existing_path = page.save_html(tmp_path / "existing_base.html")
+        existing_saved = existing_path.read_text(encoding="utf-8")
+        assert existing_saved.lower().count("<base") == 1
+        assert 'href="https://cdn.example/"' in existing_saved
+
+        # If the document has a relative <base href="/"> (e.g. Angular SPAs), resolve it to the page origin.
+        page.eval('document.querySelector("base").setAttribute("href", "/");')
+        relative_path = page.save_html(tmp_path / "relative_base.html")
+        relative_saved = relative_path.read_text(encoding="utf-8")
+        assert relative_saved.lower().count("<base") == 1
+        assert f'<base href="{http_server}/">' in relative_saved
+
 
 
 
