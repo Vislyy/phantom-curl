@@ -67,6 +67,7 @@ export interface ScriptEntry {
   code_type: string;
   src?: string;
   content?: string;
+  defer?: boolean;
   node_id: string;
 }
 
@@ -96,10 +97,14 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "Image",
   "requestAnimationFrame",
   "cancelAnimationFrame",
+  "requestIdleCallback",
+  "cancelIdleCallback",
   "matchMedia",
   "getComputedStyle",
   "IntersectionObserver",
   "ResizeObserver",
+  "KeyboardEvent",
+  "customElements",
   "MediaStream",
   "Audio",
   "HTMLDialogElement",
@@ -319,6 +324,13 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
     };
   }
 
+  if (typeof docRecord.elementFromPoint !== "function") {
+    docRecord.elementFromPoint = () => null;
+  }
+  if (typeof docRecord.elementsFromPoint !== "function") {
+    docRecord.elementsFromPoint = () => [];
+  }
+
   installDocumentWrite(document);
 
   const ImageConstructor = function (this: unknown, width?: number, height?: number) {
@@ -373,7 +385,12 @@ export function getDocumentScripts(): ScriptEntry[] {
 
     let entry: Omit<ScriptEntry, "node_id"> | null = null;
     if (rawSrc) {
-      entry = { script_type: "external", code_type: codeType, src: rawSrc };
+      entry = {
+        script_type: "external",
+        code_type: codeType,
+        src: rawSrc,
+        defer: script.hasAttribute("defer"),
+      };
     } else if (textContent.trim()) {
       entry = { script_type: "inline", code_type: codeType, content: textContent };
     }

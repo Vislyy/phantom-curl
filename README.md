@@ -1,5 +1,11 @@
 # 🕵️‍♂️ PhantomCurl
 
+[![PyPI version](https://img.shields.io/pypi/v/phantom-curl.svg)](https://pypi.org/project/phantom-curl/)
+[![Python versions](https://img.shields.io/pypi/pyversions/phantom-curl.svg)](https://pypi.org/project/phantom-curl/)
+[![CI](https://github.com/Vislyy/phantom-curl/actions/workflows/ci.yml/badge.svg)](https://github.com/Vislyy/phantom-curl/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-MkDocs%20Material-526CFE.svg)](https://vislyy.github.io/phantom-curl/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Vislyy/phantom-curl/blob/main/LICENSE)
+
 **PhantomCurl** is a Python library for HTTP requests with TLS impersonation and a lightweight HTML/JavaScript environment powered by `curl_cffi`, **Deno**, and **Linkedom**.
 
 No Selenium, Playwright, or full browser binary. It can parse a page, run classic scripts and native V8 ES modules inside a sandboxed Deno subprocess, and inspect or modify its DOM from Python. It deliberately implements a documented browser-like subset rather than claiming to replace a full browser.
@@ -25,9 +31,9 @@ No Selenium, Playwright, or full browser binary. It can parse a page, run classi
 - 📮 **Page XHR:** asynchronous `XMLHttpRequest` supports textual requests and responses, headers, redirects (`responseURL`), ready-state callbacks, load/error/abort handlers, and the same cross-origin policy as `fetch()`.
 - 💾 **Origin-scoped local storage:** `localStorage` persists across new pages for the same origin and is included in `StorageState` exports.
 - 🗃️ **Page-scoped session storage:** `sessionStorage` persists across navigations of one `Page`, but is isolated from other pages and exports.
-- 🔗 **Native & Baseline Web APIs:** `URL`, `URLSearchParams`, `Headers`, `FormData`, `AbortController`, `AbortSignal`, `performance`, `requestAnimationFrame`/`cancelAnimationFrame`, `matchMedia`, `getComputedStyle`, `IntersectionObserver`, `ResizeObserver`, `CSS.escape`, `DOMParser`, `XMLSerializer`, `MutationObserver`, and baseline `Image` / `screen` / `navigator` / scroll globals.
+- 🔗 **Native & Baseline Web APIs:** `URL`, `URLSearchParams`, `Headers`, `FormData`, `AbortController`, `AbortSignal`, `performance` (with Navigation Timing `performance.measure()` support), `requestAnimationFrame`/`cancelAnimationFrame`, `requestIdleCallback`/`cancelIdleCallback`, `matchMedia`, `getComputedStyle`, `IntersectionObserver` (async viewport notifications), `ResizeObserver`, `KeyboardEvent`, `CSS.escape`, `DOMParser`, `XMLSerializer`, `MutationObserver`, `document.elementFromPoint()`, and baseline `Image` / `screen` / `navigator` / scroll globals.
 - 🧭 **SPA History API:** `history.pushState()`, `replaceState()`, `back()`, `forward()`, and `go()` update same-origin client-side routes without fetching a new document.
-- 🖱️ **DOM events & forms:** Python can click, type, and dispatch custom events; registered JavaScript handlers run in the page context, and submit buttons submit both `GET` and `POST` (`urlencoded`, `multipart/form-data`, `text/plain`) forms.
+- 🖱️ **DOM events, keyboard & forms:** Python can `click()`, `type()`, `press()` (e.g. `Enter`, `Escape`, `Control+A`), and `dispatch_event()`; registered JavaScript handlers run in the page context, and both submit buttons and `Enter` in inputs submit `GET` and `POST` (`urlencoded`, `multipart/form-data`, `text/plain`) forms.
 - ⏳ **Page tasks & waiting:** Promise microtasks and deterministic timers are drained by the page runtime; `page.wait_for_selector()` and `page.wait_for_function()` advance the event loop timer-by-timer without waiting for later unrelated timers, while `page.console_messages` captures page `console.*` output.
 - 📄 **Document lifecycle:** page scripts can use `document.readyState`, `DOMContentLoaded`, and `window.load`.
 - 🔁 **Retry policy:** retry transient network failures and selected HTTP status codes with exponential backoff.
@@ -113,7 +119,17 @@ PhantomCurl currently consists of three implemented layers, each available in bo
 2. **Environment Layer:** `DenoContext` / `AsyncDenoContext` running a sandboxed **Deno** subprocess + **Linkedom** DOM paired with modular TypeScript bridges (`phantom_curl/engine/deno_runtime/`) accessed over newline-delimited JSON-RPC (`eval`, `initDOM`, `call`, `reset`).
 3. **Page & Bridge Layer:** `Page`/`Element` and `AsyncPage`/`AsyncElement` orchestrating HTML loading, classic scripts, native V8 ES modules (`ModuleProxyServer` / `AsyncModuleProxyServer`), `fetch()`/`XHR`, cookies, storage, timers, and snapshots through the shared network session.
 
-Read more in the [architecture documentation](https://github.com/Vislyy/phantom-curl/blob/main/docs/architecture.md).
+## 📚 Documentation
+
+Full documentation site: **[https://vislyy.github.io/phantom-curl/](https://vislyy.github.io/phantom-curl/)**
+
+- [Getting Started](https://github.com/Vislyy/phantom-curl/blob/main/docs/getting-started.md) — installation and core configuration models.
+- [Synchronous Guide](https://github.com/Vislyy/phantom-curl/blob/main/docs/guides/sync.md) — `PhantomClient`, `Page`, `Element`, forms, `press()`, and waiting helpers.
+- [Async Usage Guide](https://github.com/Vislyy/phantom-curl/blob/main/docs/async-guide.md) — parallel requests, `asyncio.Semaphore` tab pools, warm page reuse, and `StorageState`.
+- [Browser & Web APIs](https://github.com/Vislyy/phantom-curl/blob/main/docs/browser-apis.md) — exact compatibility matrix and Deno sandbox guarantees.
+- [API Reference](https://github.com/Vislyy/phantom-curl/blob/main/docs/api-reference.md) — full sync & async reference, models, and exceptions.
+- [Architecture](https://github.com/Vislyy/phantom-curl/blob/main/docs/architecture.md) — Deno V8 sandbox, IPC, ES-module proxy, and Sans-I/O internals.
+- [Troubleshooting & FAQ](https://github.com/Vislyy/phantom-curl/blob/main/docs/troubleshooting.md) — common errors, `OriginPolicy`, Windows event loop, and RAM tuning.
 
 ## Learning path
 

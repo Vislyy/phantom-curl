@@ -114,6 +114,14 @@ class AsyncElement:
         await self._page.run_event_loop()
 
     @_ensure_valid
+    async def press(self, key: str) -> None:
+        """Simulate pressing a keyboard key (e.g. ``"Enter"``, ``"Control+A"``) on this element."""
+        if not isinstance(key, str) or key == "":
+            raise ValueError("key must be a non-empty string")
+        await self._context.call("element.press", self._handle_id, key)
+        await self._page.run_event_loop()
+
+    @_ensure_valid
     async def dispatch_event(
         self,
         event_type: str,

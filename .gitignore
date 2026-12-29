@@ -43,6 +43,9 @@ htmlcov/
 # MyPy
 .mypy_cache/
 
+# MkDocs build output
+site/
+
 test.py
 page.html
 

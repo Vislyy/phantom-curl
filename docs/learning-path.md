@@ -81,12 +81,14 @@ Done means:
   allowed by `OriginPolicy`;
 - a local HTTP-server test proves the behavior.
 
-## 4. ESM loading (implemented via native Deno/V8 + local proxy)
+## 4. ESM loading & import maps (implemented via native Deno/V8 + local proxy)
 
-`ModuleLoader` runs `<script type="module">` natively in Deno (V8) through a
-page-scoped loopback `ModuleProxyServer` (`--allow-import=127.0.0.1:<port>`,
-no `--allow-net`), enforcing `OriginPolicy` and routing all module HTTP requests
-through `NetworkSession` (`curl_cffi`).
+`ModuleLoader` / `AsyncModuleLoader` run `<script type="module">` natively in
+Deno (V8) through a page-scoped loopback proxy (`ModuleProxyServer` on
+`ThreadingHTTPServer` or `AsyncModuleProxyServer` on `asyncio.start_server`,
+with `--allow-import=127.0.0.1:<port>` and no `--allow-net`), enforcing
+`OriginPolicy`, resolving `<script type="importmap">` bare and trailing-slash
+prefix specifiers, and routing all module HTTP requests through `curl_cffi`.
 
 Research topics: ES module linking and live bindings, static versus dynamic
 imports, V8 module caching, relative URL resolution, import cycles, and Deno
@@ -117,17 +119,80 @@ Done means:
 - `window.URL` is the same constructor as global `URL`;
 - `URLSearchParams` preserves duplicate keys and updates a parent URL query.
 
-## 6. Async client (future)
+## 6. Async client & pages (implemented)
 
-Only introduce it once the synchronous API is well tested. Keep the sync and
-async public interfaces aligned rather than allowing them to drift apart.
+`AsyncPhantomClient`, `AsyncPage`, and `AsyncElement` mirror the synchronous
+API on native `asyncio` (`curl_cffi.requests.AsyncSession`,
+`asyncio.create_subprocess_exec`, `asyncio.Lock` pipe serialization, a 32 MiB
+`StreamReader` line limit, and `asyncio.start_server` for threadless ES-module
+proxying), sharing Sans-I/O protocol helpers with the sync stack.
 
-Research topics: `curl_cffi.AsyncSession`, `asyncio` cancellation, semaphores,
-and deterministic asynchronous tests.
+Research topics: `curl_cffi.AsyncSession`, `asyncio` cancellation and
+`CancelledError` cleanup, `StreamReader` limits, semaphores, and deterministic
+asynchronous tests with `pytest-asyncio`.
 
 Done means:
 
-- concurrent requests honor a configurable limit;
-- cancelling one request does not close the whole client;
-- the async client has the same retry and storage semantics as the sync one;
+- concurrent requests and parallel `AsyncPage` tabs run via `asyncio.gather()`;
+- cancelling an in-flight Deno RPC cleanly terminates a stuck subprocess;
+- the async client has the same retry, proxy, cookie, and storage semantics as
+  the sync one;
 - tests use a local server and do not depend on timing guesses.
+
+## 7. Keyboard events, `press()`, and viewport observers (implemented)
+
+`Element.press(key)` and `AsyncElement.press(key)` dispatch `KeyboardEvent`
+(`keydown` -> optional `keypress` -> default action such as form submit on
+`Enter` or click on `<button>`/`<a>` -> `keyup`) with modifier combos such as
+`"Control+A"` and `"Shift+Tab"`. `IntersectionObserver` delivers batched async
+viewport entries for visible elements while honoring `unobserve()`,
+`disconnect()`, and `takeRecords()`.
+
+Research topics: W3C UI Events (`KeyboardEvent`), HTML implicit form
+submission, `IntersectionObserver` async delivery semantics, and
+`requestIdleCallback`.
+
+Done means:
+
+- `press("Enter")` inside an `<input>` submits `GET` and `POST` forms unless
+  cancelled via `event.preventDefault()`;
+- modifier shortcuts set `ctrlKey`/`shiftKey`/`altKey`/`metaKey` without
+  mutating input text;
+- `IntersectionObserver` callbacks run asynchronously and integrate with
+  `wait_for_selector()`.
+
+## 8. Fetch `Request` / `Response` & binary payloads (future)
+
+Extend the JS `fetch()` bridge to accept `Request` objects, construct synthetic
+`Response` instances, decode binary responses via `arrayBuffer()` and `blob()`,
+and support `new FormData(formElement)`.
+
+Research topics: WHATWG Fetch Standard `Request`/`Response` cloning, base64 vs
+binary IPC encoding, and HTML form-associated controls.
+
+Done means:
+
+- `fetch(new Request('/api/value', { method: 'POST', body: '...' }))` works in
+  both sync and async pages;
+- `response.arrayBuffer()` and `response.blob()` return accurate byte lengths;
+- `new FormData(form)` collects enabled controls using the same rules as form
+  submission.
+
+## 9. Script scheduling & DOM engine trade-offs (future)
+
+Improve compatibility with heavy client-rendered SPAs by modeling `defer`/
+`async` script ordering, inline `onclick`/`onsubmit` attributes, programmatic
+`form.submit()`, and benchmarking Linkedom + incremental polyfills against
+alternative DOM engines (e.g. Happy-DOM for Shadow DOM and CSS cascade).
+
+Research topics: HTML parser script execution order, Shadow DOM encapsulation,
+CSS specificity/cascade cost vs RAM budget, and reproducible cross-site
+benchmarks.
+
+Done means:
+
+- `<script defer>` executes in document order before `DOMContentLoaded`;
+- inline `onclick="..."` and `form.submit()` trigger the same bridges as
+  `addEventListener` and button clicks;
+- benchmark numbers document RAM, startup latency, and error counts across a
+  repeatable suite of real websites.
