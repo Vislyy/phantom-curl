@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "phantom-curl"
-version = "0.1.0"
+version = "0.3.0"
 description = "HTTP client with TLS impersonation and an embedded JavaScript/DOM runtime"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = {file = "LICENSE"}
 authors = [
     { name = "Vislyy", email = "visslyxd@gmail.com" }
 ]
-keywords = ["scraping", "curl-cffi", "quickjs", "tls-impersonation", "dom"]
+keywords = ["scraping", "curl-cffi", "tls-impersonation", "dom"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -22,7 +22,7 @@ classifiers = [
 
 dependencies = [
     "curl_cffi>=0.6.0",
-    "quickjs>=1.19.0",
+    "deno>=2.0.0",
     "language-tags>=1.2.0",
 ]
 
@@ -30,13 +30,17 @@ dependencies = [
 captcha = ["2captcha-python>=1.2.0"]
 dev = [
     "pytest>=7.0",
+    "pytest-asyncio>=0.23.0",
     "ruff>=0.1.0",
     "mypy>=1.0",
 ]
 
 [tool.ruff]
 line-length = 120
-target-version = "py39"
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]
 
 [tool.mypy]
 ignore_missing_imports = true

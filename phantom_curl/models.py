@@ -13,7 +13,7 @@ Classes in this module fall into two categories:
 2. Active proxy objects (Element) — wrappers around live JS engine
    objects, whose methods perform real operations through the Bridge
    Layer. Such classes live outside this module (see engine/), since
-   they require a reference to an active QuickJS context.
+   they require a reference to an active DenoContext context.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, FrozenSet, Iterator, Mapping, Optional
+from typing import Any, FrozenSet, Iterator, Mapping, Optional, ClassVar
 from urllib.parse import quote, unquote, urlparse, urlsplit
 from language_tags import tags
 
@@ -726,3 +726,50 @@ class OriginPolicy:
         if port in {None, default_port}:
             return f"{scheme}://{rendered_host}"
         return f"{scheme}://{rendered_host}:{port}"
+
+
+@dataclass(frozen=True, slots=True)
+class ConsoleMessage:
+    """A single ``console.*`` log entry captured from page JavaScript.
+
+    Attributes:
+        log_level: Console severity (``"log"``, ``"info"``, ``"warn"``,
+            ``"error"``, or ``"debug"``).
+        text: Formatted message text produced from the logged arguments.
+    """
+
+    log_level: str
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class NavigationData:
+    """Validated parameters for a document navigation request (GET or POST).
+
+    Attributes:
+        url: Resolved HTTP(S) destination URL.
+        method: HTTP method (``"GET"`` or ``"POST"``).
+        body: Optional serialized request body for POST form submissions.
+        content_type: Optional ``Content-Type`` header value for ``body``.
+    """
+
+    url: str
+    method: str = "GET"
+    body: Optional[str] = None
+    content_type: Optional[str] = None
+
+    _VALID_METHODS: ClassVar[FrozenSet[str]] = frozenset({"GET", "POST"})
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.url, str):
+            raise ValueError("url must be a string")
+        if not isinstance(self.method, str):
+            raise ValueError("method must be a string")
+        if self.body is not None and not isinstance(self.body, str):
+            raise ValueError("body must be a string")
+        if self.content_type is not None and not isinstance(self.content_type, str):
+            raise ValueError("content type must be a string")
+
+        if self.method not in self._VALID_METHODS:
+            allowed = ", ".join(sorted(self._VALID_METHODS))
+            raise ValueError(f"Navigation method must be one of: {allowed}")

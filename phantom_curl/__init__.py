@@ -1,5 +1,8 @@
 """Public API for PhantomCurl."""
 
+from phantom_curl.async_client import AsyncPhantomClient
+from phantom_curl.async_element import AsyncElement
+from phantom_curl.async_page import AsyncPage
 from phantom_curl.client import PhantomClient
 from phantom_curl.exceptions import (
     ConnectionRejectedError,
@@ -8,6 +11,7 @@ from phantom_curl.exceptions import (
     JSRuntimeError,
     PhantomError,
     RequestTimeoutError,
+    WaitTimeoutError,
     StaleElementError,
 )
 from phantom_curl.models import (
@@ -19,11 +23,15 @@ from phantom_curl.models import (
     RetryConfig,
     StealthConfig,
     StorageState,
+    ConsoleMessage,
 )
 from phantom_curl.page import Page
 from phantom_curl.element import Element
 
 __all__ = [
+    "AsyncElement",
+    "AsyncPage",
+    "AsyncPhantomClient",
     "PhantomClient",
     "Page",
     "Cookie",
@@ -33,6 +41,7 @@ __all__ = [
     "Response",
     "Element",
     "RetryConfig",
+    "ConsoleMessage",
     "StealthConfig",
     "StorageState",
     "PhantomError",
@@ -42,4 +51,5 @@ __all__ = [
     "JSRuntimeError",
     "RequestTimeoutError",
     "StaleElementError",
+    "WaitTimeoutError"
 ]

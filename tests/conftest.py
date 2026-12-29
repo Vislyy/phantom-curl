@@ -434,6 +434,77 @@ class _TestHandler(BaseHTTPRequestHandler):
             self._send(200, body, "text/html")
             return
 
+        if parsed.path == "/post-form-page/":
+            body = b"""
+                <html><body>
+                    <form id="login-form" action="/post-form-target/" method="post">
+                        <input id="post-user" name="username" value="">
+                        <input id="post-remember" type="checkbox" name="remember" checked>
+                        <input id="post-unused" type="checkbox" name="unused">
+                        <button id="post-submit" type="submit">Sign in</button>
+                    </form>
+                    <form id="multipart-form" action="/post-form-redirect/" method="post" enctype="multipart/form-data">
+                        <input id="mp-note" name="note" value="hello-mp">
+                        <button id="mp-submit" type="submit">Upload</button>
+                    </form>
+                    <form id="prevented-post-form" action="/post-form-target/" method="post">
+                        <input name="username" value="blocked">
+                        <button id="prevented-post-submit" type="submit">Blocked</button>
+                    </form>
+                    <script>
+                        document.querySelector('#prevented-post-form').addEventListener('submit', function (event) {
+                            event.preventDefault();
+                            document.body.setAttribute('prevented-post-ran', 'yes');
+                        });
+                    </script>
+                </body></html>
+            """
+            self._send(200, body, "text/html")
+            return
+
+        if parsed.path == "/post-form-done/":
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+            session_cookie = cookies["post_session"].value if "post_session" in cookies else ""
+            body = f'<html><body data-session="{session_cookie}">Done</body></html>'.encode()
+            self._send(200, body, "text/html")
+            return
+
+        if parsed.path == "/api/redirect/start":
+            self.send_response(302)
+            self.send_header("Location", "target")
+            self.send_header("Set-Cookie", "hop_cookie=from-redirect; Path=/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if parsed.path == "/api/redirect/target":
+            cookies = SimpleCookie(self.headers.get("Cookie", ""))
+            self._send_json(
+                200,
+                {
+                    "method": "GET",
+                    "hop_cookie": cookies["hop_cookie"].value if "hop_cookie" in cookies else None,
+                    "authorization": self.headers.get("Authorization"),
+                    "content_type": self.headers.get("Content-Type"),
+                },
+            )
+            return
+
+        if parsed.path == "/api/redirect/loop":
+            self.send_response(302)
+            self.send_header("Location", "/api/redirect/loop")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if parsed.path == "/api/redirect/to":
+            target = parse_qs(parsed.query).get("url", [""])[0]
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
         if parsed.path == "/modules/math.js":
             type(self).math_module_requests += 1
             self._send(200, b"export const answer = 42;\nexport default 'math';", "text/javascript")
@@ -839,6 +910,64 @@ class _TestHandler(BaseHTTPRequestHandler):
                     "content_type": self.headers.get("Content-Type"),
                     "referer": self.headers.get("Referer"),
                     "cookies": {name: morsel.value for name, morsel in cookies.items()},
+                },
+            )
+            return
+
+        if path == "/post-form-target/":
+            content_length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(content_length).decode()
+            fields = parse_qs(raw_body)
+            username = fields.get("username", [""])[0]
+            remember = fields.get("remember", [""])[0]
+            unused = fields.get("unused", [""])[0]
+            content_type = self.headers.get("Content-Type", "")
+            referer = self.headers.get("Referer", "")
+            html = (
+                f'<html><body data-username="{username}" data-remember="{remember}" '
+                f'data-unused="{unused}" data-content-type="{content_type}" '
+                f'data-referer="{referer}">POST OK</body></html>'
+            ).encode()
+            self._send(200, html, "text/html")
+            return
+
+        if path == "/post-form-redirect/":
+            content_length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(content_length).decode()
+            content_type = self.headers.get("Content-Type", "")
+            ok_multipart = (
+                content_type.startswith("multipart/form-data; boundary=")
+                and 'name="note"\r\n\r\nhello-mp\r\n' in raw_body
+            )
+            cookie_val = "mp-ok" if ok_multipart else "mp-bad"
+            self.send_response(303)
+            self.send_header("Location", "/post-form-done/")
+            self.send_header("Set-Cookie", f"post_session={cookie_val}; Path=/")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if path in {"/api/redirect/post-302", "/api/redirect/post-303", "/api/redirect/post-307"}:
+            status_code = int(path.rsplit("-", 1)[1])
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length > 0:
+                self.rfile.read(content_length)
+            self.send_response(status_code)
+            self.send_header("Location", "/api/redirect/target")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+
+        if path == "/api/redirect/target":
+            content_length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(content_length).decode()
+            self._send_json(
+                200,
+                {
+                    "method": "POST",
+                    "body": raw_body,
+                    "content_type": self.headers.get("Content-Type"),
+                    "authorization": self.headers.get("Authorization"),
                 },
             )
             return

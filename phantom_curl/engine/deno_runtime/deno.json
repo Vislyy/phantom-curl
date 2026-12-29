@@ -1,0 +1,14 @@
+{
+  "tasks": {
+    "dev": "deno run --no-prompt --allow-read=. runtime.ts",
+    "test": "deno test --allow-all",
+    "check": "deno check runtime.ts worker.ts ipc.ts dom.ts browser_apis.ts elements.ts storage.ts timers.ts network.ts navigation.ts"
+  },
+  "imports": {
+    "linkedom": "npm:linkedom@0.18.5"
+  },
+  "compilerOptions": {
+    "strict": true,
+    "lib": ["esnext", "dom", "deno.ns"]
+  }
+}

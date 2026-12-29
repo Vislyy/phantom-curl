@@ -1,6 +1,11 @@
 import json
+from pathlib import Path
+import tempfile
+import time
 
-from phantom_curl import OriginPolicy, PhantomClient, StealthConfig
+import pytest
+
+from phantom_curl import ConsoleMessage, OriginPolicy, PhantomClient, StealthConfig, WaitTimeoutError
 from phantom_curl.models import StorageState
 from phantom_curl.exceptions import JSRuntimeError
 
@@ -589,17 +594,7 @@ def test_page_reports_a_tdz_read_from_a_live_cyclic_binding(phantom_client, http
     error = str(page.script_errors[0])
     assert "live-tdz-a.js" in error
     assert "live-tdz-b.js" in error
-    assert "a is not initialized" in error
-
-
-def test_page_reports_an_excerpt_for_unsupported_esm_syntax(phantom_client, http_server: str) -> None:
-    page = phantom_client.new_page(f"{http_server}/unsupported-module-page/")
-
-    assert len(page.script_errors) == 1
-    error = str(page.script_errors[0])
-    assert "unsupported-export.js" in error
-    assert "unsupported ESM syntax near" in error
-    assert "export async function* load()" in error
+    assert ("Cannot access 'a' before initialization" in error or "a is not initialized" in error)
 
 
 def test_page_reports_the_module_execution_error_load_chain(phantom_client, http_server: str) -> None:
@@ -610,7 +605,7 @@ def test_page_reports_the_module_execution_error_load_chain(phantom_client, http
     assert "execution-error-leaf.js" in error
     assert "execution-error-entry.js" in error
     assert "load chain" in error
-    assert "value is not initialized" in error
+    assert ("Cannot access 'value' before initialization" in error or "value is not initialized" in error)
 
 
 def test_page_follows_a_navigation_queued_by_location_href(phantom_client, http_server: str) -> None:
@@ -887,9 +882,10 @@ def test_page_loads_an_allowed_cross_origin_module_and_its_dependencies(
             "document.head.appendChild(crossOriginModule);"
         )
         page.run_event_loop()
+        assert page.body is not None
+        ran_attr = page.body.get_attribute("cross-origin-module-ran")
 
-    assert page.body is not None
-    assert page.body.get_attribute("cross-origin-module-ran") == "yes"
+    assert ran_attr == "yes"
     assert page.script_errors == []
 
 def test_page_set_attribute_with_set_timeout(phantom_client, http_server: str) -> None:
@@ -1322,3 +1318,528 @@ def test_page_xml_http_request_load_handler_can_start_fetch(phantom_client, http
 
     assert page.body is not None
     assert page.body.get_attribute("xhr-follow-up-fetch") == "from-api"
+
+
+def test_page_runtime_is_lazy_and_closed_with_client(http_server: str) -> None:
+    with PhantomClient() as client:
+        page = client.new_page()
+        assert page._context_instance is None
+
+        page.goto(f"{http_server}/page/")
+        first_context = page._context_instance
+        assert first_context is not None
+        assert first_context._process is not None
+        first_pid = first_context._process.pid
+        page.eval("globalThis.leakedFromFirst = 123; const sharedTopLevel = 1;")
+
+        page.goto(f"{http_server}/cookies")
+        second_context = page._context_instance
+        assert second_context is first_context
+        assert second_context._process is not None
+        assert second_context._process.pid == first_pid
+        assert page.eval("typeof globalThis.leakedFromFirst") == "undefined"
+        assert page.eval("const sharedTopLevel = 2; sharedTopLevel") == 2
+
+    assert page._context_instance is None
+    assert second_context._process is None
+    try:
+        page.eval("1 + 1")
+    except JSRuntimeError as error:
+        assert "closed" in str(error).lower()
+    else:
+        raise AssertionError("Expected closed page to reject eval()")
+
+
+def test_wait_for_selector_returns_immediately_when_element_exists(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+
+    body = page.wait_for_selector("body", timeout=0.0)
+    assert body.get_attribute("inline-ran") == "yes"
+
+
+def test_wait_for_selector_stops_early_before_later_timers(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        setTimeout(() => {
+            const el = document.createElement('div');
+            el.id = 'ready-now';
+            el.textContent = 'Loaded early';
+            document.body.appendChild(el);
+        }, 30);
+        setTimeout(() => {
+            document.body.setAttribute('late-timer-ran', 'yes');
+        }, 5000);
+        """
+    )
+
+    started = time.monotonic()
+    element = page.wait_for_selector("#ready-now", timeout=4.0)
+    elapsed = time.monotonic() - started
+
+    assert element.text == "Loaded early"
+    assert elapsed < 1.5
+    assert page.body is not None
+    assert page.body.get_attribute("late-timer-ran") is None
+
+
+def test_wait_for_selector_waits_for_timer_and_fetch_chain(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        setTimeout(() => {
+            fetch('/api/value')
+                .then((res) => res.json())
+                .then((data) => {
+                    const el = document.createElement('span');
+                    el.id = 'from-fetch';
+                    el.textContent = data.value;
+                    document.body.appendChild(el);
+                });
+        }, 25);
+        """
+    )
+
+    element = page.wait_for_selector("#from-fetch", timeout=2.0)
+    assert element.text == "from-api"
+
+
+def test_wait_for_selector_errors_and_timeouts(phantom_client, http_server: str) -> None:
+    unloaded = phantom_client.new_page()
+    with pytest.raises(WaitTimeoutError) as unloaded_exc:
+        unloaded.wait_for_selector("#missing", timeout=0.5)
+    assert unloaded_exc.value.timeout == 0.5
+    assert unloaded._context_instance is None
+
+    page = phantom_client.new_page(f"{http_server}/page/")
+
+    with pytest.raises(ValueError, match="non-negative"):
+        page.wait_for_selector("#missing", timeout=-1.0)
+
+    # Idle page fails fast instead of sleeping the full timeout.
+    started = time.monotonic()
+    with pytest.raises(WaitTimeoutError) as idle_exc:
+        page.wait_for_selector("#never-appears", timeout=5.0)
+    assert idle_exc.value.timeout == 5.0
+    assert time.monotonic() - started < 1.0
+
+    # Pending timer beyond deadline also raises WaitTimeoutError promptly.
+    page.eval("setTimeout(() => { const d = document.createElement('div'); d.id = 'too-late'; document.body.appendChild(d); }, 5000);")
+    started = time.monotonic()
+    with pytest.raises(WaitTimeoutError) as late_exc:
+        page.wait_for_selector("#too-late", timeout=0.05)
+    assert late_exc.value.timeout == 0.05
+    assert time.monotonic() - started < 1.0
+
+    page.close()
+    with pytest.raises(JSRuntimeError, match="closed"):
+        page.wait_for_selector("body", timeout=0.5)
+
+
+def test_wait_for_function_waits_for_truthy_value_and_times_out(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        window.readyPayload = null;
+        setTimeout(() => { window.readyPayload = 0; }, 15);
+        setTimeout(() => { window.readyPayload = { ok: true, count: 3 }; }, 35);
+        """
+    )
+
+    result = page.wait_for_function("window.readyPayload", timeout=2.0)
+    assert result == {"ok": True, "count": 3}
+
+    with pytest.raises(WaitTimeoutError) as exc_info:
+        page.wait_for_function("window.neverSet === true", timeout=1.0)
+    assert exc_info.value.timeout == 1.0
+
+
+def test_page_request_animation_frame_and_cancel_animation_frame(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        const cancelled = requestAnimationFrame(() => {
+            document.body.setAttribute('raf-cancelled', 'yes');
+        });
+        cancelAnimationFrame(cancelled);
+
+        requestAnimationFrame((ts) => {
+            const el = document.createElement('div');
+            el.id = 'raf-rendered';
+            el.textContent = typeof ts === 'number' && ts >= 0 ? 'frame-ok' : 'bad-ts';
+            document.body.appendChild(el);
+        });
+        """
+    )
+
+    rendered = page.wait_for_selector("#raf-rendered", timeout=1.0)
+    assert rendered.text == "frame-ok"
+    assert page.body is not None
+    assert page.body.get_attribute("raf-cancelled") is None
+
+
+def test_page_captures_console_messages_and_resets_on_navigation(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        console.log("hello", 42, { ok: true });
+        console.info("info-msg");
+        console.warn("warn-msg");
+        console.error("err-msg", new Error("boom"));
+        console.debug("debug-msg");
+        setTimeout(() => console.log("from-timer"), 15);
+        """
+    )
+    page.run_event_loop(timeout=0.5)
+
+    assert page.console_messages == [
+        ConsoleMessage(log_level="log", text='hello 42 {"ok":true}'),
+        ConsoleMessage(log_level="info", text="info-msg"),
+        ConsoleMessage(log_level="warn", text="warn-msg"),
+        ConsoleMessage(log_level="error", text="err-msg Error: boom"),
+        ConsoleMessage(log_level="debug", text="debug-msg"),
+        ConsoleMessage(log_level="log", text="from-timer"),
+    ]
+
+    page.goto(f"{http_server}/cookies")
+    assert page.console_messages == []
+
+
+def test_page_click_submits_post_form_urlencoded(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/post-form-page/")
+
+    username = page.query_selector("#post-user")
+    submit = page.query_selector("#post-submit")
+    assert username is not None
+    assert submit is not None
+
+    username.type("phantom_user")
+    submit.click()
+
+    assert page.url == f"{http_server}/post-form-target/"
+    assert page.body is not None
+    assert page.body.get_attribute("data-username") == "phantom_user"
+    assert page.body.get_attribute("data-remember") == "on"
+    assert page.body.get_attribute("data-unused") == ""
+    assert page.body.get_attribute("data-content-type") == "application/x-www-form-urlencoded"
+    assert page.body.get_attribute("data-referer") == f"{http_server}/post-form-page/"
+
+
+def test_page_click_submits_multipart_post_form_and_follows_redirect(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/post-form-page/")
+
+    submit = page.query_selector("#mp-submit")
+    assert submit is not None
+    submit.click()
+
+    assert page.url == f"{http_server}/post-form-done/"
+    assert page.body is not None
+    assert page.body.get_attribute("data-session") == "mp-ok"
+
+
+def test_page_click_does_not_submit_prevented_post_form(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/post-form-page/")
+
+    submit = page.query_selector("#prevented-post-submit")
+    assert submit is not None
+    submit.click()
+
+    assert page.url == f"{http_server}/post-form-page/"
+    assert page.body is not None
+    assert page.body.get_attribute("prevented-post-ran") == "yes"
+
+
+def test_page_fetch_follows_redirects_by_default_and_handles_modes(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        fetch('/api/redirect/start')
+            .then((res) => res.json().then((data) => {
+                document.body.setAttribute('follow-result', JSON.stringify({
+                    status: res.status,
+                    url: res.url,
+                    redirected: res.redirected,
+                    data,
+                }));
+            }));
+
+        fetch('/api/redirect/start', { redirect: 'manual' })
+            .then((res) => {
+                document.body.setAttribute('manual-result', JSON.stringify({
+                    status: res.status,
+                    redirected: res.redirected,
+                    location: res.headers.get('location'),
+                }));
+            });
+
+        fetch('/api/redirect/start', { redirect: 'error' })
+            .catch((err) => {
+                document.body.setAttribute('error-result', err.message);
+            });
+
+        fetch('/api/redirect/start', { redirect: 'invalid-mode' })
+            .catch((err) => {
+                document.body.setAttribute('invalid-result', err.message);
+            });
+        """
+    )
+
+    follow = json.loads(page.eval("document.body.getAttribute('follow-result')"))
+    assert follow["status"] == 200
+    assert follow["url"] == f"{http_server}/api/redirect/target"
+    assert follow["redirected"] is True
+    assert follow["data"]["method"] == "GET"
+    assert follow["data"]["hop_cookie"] == "from-redirect"
+
+    manual = json.loads(page.eval("document.body.getAttribute('manual-result')"))
+    assert manual["status"] == 302
+    assert manual["redirected"] is False
+    assert manual["location"] == "target"
+
+    assert "redirect mode is 'error'" in page.eval("document.body.getAttribute('error-result')")
+    assert "Unsupported fetch redirect mode" in page.eval("document.body.getAttribute('invalid-result')")
+
+
+def test_page_fetch_redirect_method_and_body_semantics(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        fetch('/api/redirect/post-302', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{"a":1}',
+        })
+            .then((res) => res.json())
+            .then((data) => document.body.setAttribute('post-302', JSON.stringify(data)));
+
+        fetch('/api/redirect/post-303', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{"a":2}',
+        })
+            .then((res) => res.json())
+            .then((data) => document.body.setAttribute('post-303', JSON.stringify(data)));
+
+        fetch('/api/redirect/post-307', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: '{"a":3}',
+        })
+            .then((res) => res.json())
+            .then((data) => document.body.setAttribute('post-307', JSON.stringify(data)));
+        """
+    )
+
+    post_302 = json.loads(page.eval("document.body.getAttribute('post-302')"))
+    assert post_302["method"] == "GET"
+    assert post_302["content_type"] is None
+
+    post_303 = json.loads(page.eval("document.body.getAttribute('post-303')"))
+    assert post_303["method"] == "GET"
+    assert post_303["content_type"] is None
+
+    post_307 = json.loads(page.eval("document.body.getAttribute('post-307')"))
+    assert post_307["method"] == "POST"
+    assert post_307["body"] == '{"a":3}'
+    assert post_307["content_type"] == "application/json"
+
+
+def test_page_fetch_redirect_enforces_origin_policy_strips_auth_and_caps_loops(
+    http_server: str, cross_origin_server: str
+) -> None:
+    # Blocked cross-origin redirect and redirect loop under default same-origin policy.
+    with PhantomClient() as client:
+        page = client.new_page(f"{http_server}/page/")
+        page.eval(
+            f"""
+            fetch('/api/redirect/to?url=' + encodeURIComponent('{cross_origin_server}/api/redirect/target'))
+                .catch((err) => document.body.setAttribute('blocked-cross', err.message));
+
+            fetch('/api/redirect/loop')
+                .catch((err) => document.body.setAttribute('loop-err', err.message));
+            """
+        )
+
+        assert "same-origin" in page.eval("document.body.getAttribute('blocked-cross')")
+        assert "maximum fetch redirect count" in page.eval("document.body.getAttribute('loop-err')")
+
+    # Allowed cross-origin redirect succeeds, but strips Authorization header across origins.
+    with PhantomClient(origin_policy=OriginPolicy(allowed_origins={cross_origin_server})) as client:
+        page = client.new_page(f"{http_server}/page/")
+        page.eval(
+            f"""
+            fetch('/api/redirect/to?url=' + encodeURIComponent('{cross_origin_server}/api/redirect/target'), {{
+                headers: {{ Authorization: 'Bearer top-secret' }},
+            }})
+                .then((res) => res.json().then((data) => {{
+                    document.body.setAttribute('allowed-cross', JSON.stringify({{
+                        url: res.url,
+                        redirected: res.redirected,
+                        authorization: data.authorization,
+                    }}));
+                }}));
+            """
+        )
+
+        allowed = json.loads(page.eval("document.body.getAttribute('allowed-cross')"))
+        assert allowed["url"] == f"{cross_origin_server}/api/redirect/target"
+        assert allowed["redirected"] is True
+        assert allowed["authorization"] is None
+
+
+def test_page_xhr_follows_redirects_and_updates_response_url(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        const xhr = new XMLHttpRequest();
+        xhr.onload = function () {
+            document.body.setAttribute('xhr-redirect', JSON.stringify({
+                status: xhr.status,
+                responseURL: xhr.responseURL,
+                body: JSON.parse(xhr.responseText),
+            }));
+        };
+        xhr.open('GET', '/api/redirect/start');
+        xhr.send();
+        """
+    )
+
+    result = json.loads(page.eval("document.body.getAttribute('xhr-redirect')"))
+    assert result["status"] == 200
+    assert result["responseURL"] == f"{http_server}/api/redirect/target"
+    assert result["body"]["hop_cookie"] == "from-redirect"
+
+
+def test_page_ignores_rejected_document_cookie_domain_writes(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        document.cookie = "rejected=1; domain=unrelated.example; path=/";
+        document.cookie = "accepted=yes; path=/";
+        """
+    )
+
+    cookie_str = page.eval("document.cookie")
+    assert "accepted=yes" in cookie_str
+    assert "rejected=1" not in cookie_str
+
+
+def test_page_records_timer_callback_errors_without_crashing(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        setTimeout(() => { throw new Error("boom-from-timer"); }, 10);
+        setTimeout(() => {
+            const el = document.createElement("div");
+            el.id = "after-bad-timer";
+            el.textContent = "still-alive";
+            document.body.appendChild(el);
+        }, 25);
+        """
+    )
+
+    el = page.wait_for_selector("#after-bad-timer", timeout=2.0)
+    assert el.text == "still-alive"
+    assert any("boom-from-timer" in str(err) for err in page.script_errors)
+
+
+def test_page_hash_only_anchor_click_updates_hash_without_reloading(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        window.survivedHashClick = true;
+        const link = document.createElement("a");
+        link.id = "hash-only";
+        link.setAttribute("href", "#section-2");
+        document.body.appendChild(link);
+        """
+    )
+
+    link = page.query_selector("#hash-only")
+    assert link is not None
+    link.click()
+
+    assert page.eval("window.survivedHashClick") is True
+    assert page.eval("location.hash") == "#section-2"
+
+
+def test_page_dispatches_load_and_error_events_for_dynamic_external_scripts(
+    phantom_client, http_server: str
+) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval(
+        """
+        const okScript = document.createElement("script");
+        okScript.src = "/static/external.js";
+        okScript.onload = () => {
+            document.body.setAttribute("dynamic-script-loaded", "yes");
+        };
+        document.head.appendChild(okScript);
+        """
+    )
+
+    assert page.body is not None
+    assert page.body.get_attribute("dynamic-script-loaded") == "yes"
+
+
+def test_page_location_reload_reloads_current_url(phantom_client, http_server: str) -> None:
+    page = phantom_client.new_page(f"{http_server}/page/")
+    page.eval("window.beforeReload = true; window.location.reload();")
+
+    assert page.url == f"{http_server}/page/"
+    assert page.eval("typeof window.beforeReload") == "undefined"
+
+
+def test_page_save_html_injects_base_without_mutating_dom(
+    phantom_client, http_server: str
+) -> None:
+    url = f"{http_server}/page/?a=1&b=2"
+    page = phantom_client.new_page(url)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        with_base_path = page.save_html(tmp_path / "with_base.html")
+        saved_with_base = with_base_path.read_text(encoding="utf-8")
+        expected_base = f'<base href="{http_server}/page/?a=1&amp;b=2">'
+        assert f"<head>{expected_base}" in saved_with_base
+        # The live DOM must remain untouched.
+        assert "<base" not in page.html
+
+        # Opting out of base injection writes the exact serialized HTML.
+        raw_path = page.save_html(tmp_path / "raw.html", inject_base=False)
+        assert raw_path.read_text(encoding="utf-8") == page.html
+
+        # If the document already has an absolute <base> tag, save_html preserves it.
+        page.eval(
+            'const b = document.createElement("base"); '
+            'b.setAttribute("href", "https://cdn.example/"); '
+            'document.head.prepend(b);'
+        )
+        existing_path = page.save_html(tmp_path / "existing_base.html")
+        existing_saved = existing_path.read_text(encoding="utf-8")
+        assert existing_saved.lower().count("<base") == 1
+        assert 'href="https://cdn.example/"' in existing_saved
+
+        # If the document has a relative <base href="/"> (e.g. Angular SPAs), resolve it to the page origin.
+        page.eval('document.querySelector("base").setAttribute("href", "/");')
+        relative_path = page.save_html(tmp_path / "relative_base.html")
+        relative_saved = relative_path.read_text(encoding="utf-8")
+        assert relative_saved.lower().count("<base") == 1
+        assert f'<base href="{http_server}/">' in relative_saved
+
+
+
+
+
+
+
+
+

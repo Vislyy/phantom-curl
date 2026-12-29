@@ -20,32 +20,36 @@ calling goto() again replaces the previously loaded document.
 
 from __future__ import annotations
 
-import json
 import logging
+import os
+from pathlib import Path
 import time
 
-from typing import Any, ClassVar, FrozenSet, Optional
+from typing import Any, Callable, ClassVar, FrozenSet, Optional, TypeVar, Union
 from urllib.parse import urljoin, urlsplit
 
 from phantom_curl.bridge.interceptor import FetchInterceptor
 from phantom_curl.bridge.event_loop import TimerBridge
-from phantom_curl.bridge.module_loader import ModuleLoader
-from phantom_curl.engine.context import JSContext
+from phantom_curl.bridge.module_server import ModuleLoader, ModuleProxyServer
+from phantom_curl.engine.deno_context import DenoContext
 from phantom_curl.engine.dom_builder import DOMBuilder
 from phantom_curl.element import Element
-from phantom_curl.models import OriginPolicy, Response
-from phantom_curl.exceptions import InterceptorError, JSRuntimeError
+from phantom_curl.models import OriginPolicy, Response, ConsoleMessage, NavigationData
+from phantom_curl.exceptions import InterceptorError, JSRuntimeError, WaitTimeoutError
 from phantom_curl.network.session import NetworkSession
+from phantom_curl.utils.html_utils import prepare_saved_html
 from phantom_curl.utils.request_builder import build_request_options
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 class Page:
     """
     A single virtual browser tab combining a JS execution context and
     a live DOM document.
 
-    Page ties together the Environment Layer (JSContext + DOMBuilder)
+    Page ties together the Environment Layer (DenoContext + DOMBuilder)
     with the Network Layer, using a shared NetworkSession so that
     cookies set during regular HTTP requests (e.g. via PhantomClient)
     are visible to requests made from within this page, and vice versa.
@@ -85,52 +89,118 @@ class Page:
         self._session = session
         self._stealth_config = session.stealth_config
         self._origin_policy = origin_policy or OriginPolicy()
+        self._context_instance: Optional[DenoContext] = None
+        self._dom_builder_instance: Optional[DOMBuilder] = None
         self._fetch_interceptor: Optional[FetchInterceptor] = None
+        self._module_proxy: Optional[ModuleProxyServer] = None
         self._module_loader: Optional[ModuleLoader] = None
         self._timer_bridge: Optional[TimerBridge] = None
         self._automatic_navigation_depth = 0
-        self._reset_runtime()
+        self._closed = False
 
         self._generation = 0
         self._executed_scripts_ids: set[str] = set()
 
         self._session_storage: dict[str, dict[str, str]] = {}
 
+        self._pending_navigations: list = []
+
         self.response: Optional[Response] = None
         self.script_errors: list[Exception] = []
+        self.console_messages: list[ConsoleMessage] = []
 
         self.url: Optional[str] = None
         self.origin: str = ""
         self.referrer: str = ""
 
     @property
+    def _context(self) -> DenoContext:
+        """Lazily initialize and return the active ``DenoContext`` for this page."""
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        if self._context_instance is None:
+            self._reset_runtime()
+        assert self._context_instance is not None
+        return self._context_instance
+
+    @property
+    def _dom_builder(self) -> DOMBuilder:
+        """Lazily initialize and return the ``DOMBuilder`` bound to this page's context."""
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        if self._dom_builder_instance is None:
+            self._reset_runtime()
+        assert self._dom_builder_instance is not None
+        return self._dom_builder_instance
+
+    def _close_runtime(self) -> None:
+        """Terminate the Deno subprocess and local module proxy, clearing bridge references."""
+        if self._context_instance is not None:
+            self._context_instance.close()
+            self._context_instance = None
+        self._dom_builder_instance = None
+        self._fetch_interceptor = None
+        self._module_loader = None
+        if self._module_proxy is not None:
+            self._module_proxy.close()
+            self._module_proxy = None
+        self._timer_bridge = None
+
+    def close(self) -> None:
+        """Close the underlying Deno runtime and mark this page as closed."""
+        self._closed = True
+        self._close_runtime()
+
+    def __enter__(self) -> Page:
+        """Enter the context manager and return this page."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the page runtime when exiting the context manager."""
+        self.close()
+
+    def __del__(self) -> None:
+        """Best-effort cleanup of the Deno subprocess on garbage collection."""
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
     def html(self) -> str:
+        """Return the current serialized HTML document (including DOCTYPE when present)."""
         return self._dom_builder.serialize()
 
     @property
     def title(self) -> str:
+        """Return the document ``<title>`` text, or an empty string if absent."""
         title = self.query_selector("title")
         return title.text if title else ""
 
     @property
     def text(self) -> str:
+        """Return the visible text content of ``<body>``, or an empty string if absent."""
         body = self.query_selector("body")
         return body.text if body else ""
 
     @property
     def body(self) -> Optional[Element]:
+        """Return the ``<body>`` element proxy, or ``None`` if absent."""
         return self.query_selector("body")
 
     @property
     def head(self) -> Optional[Element]:
+        """Return the ``<head>`` element proxy, or ``None`` if absent."""
         return self.query_selector("head")
 
     @property
     def status_code(self) -> Optional[int]:
+        """Return the HTTP status code of the last navigation, or ``None`` before loading."""
         return self.response.status_code if self.response is not None else None
 
     @property
     def ok(self) -> Optional[bool]:
+        """Return whether the last navigation succeeded (2xx), or ``None`` before loading."""
         return self.response.ok if self.response is not None else None
 
     @property
@@ -139,16 +209,47 @@ class Page:
         return self.response is not None
         
     def _reset_runtime(self) -> None:
-        """Create a fresh JS environment for each navigation."""
-        self._context = JSContext()
-        self._fetch_interceptor = None
-        self._module_loader = None
-        self._timer_bridge = None
-        self._dom_builder = DOMBuilder(
-            self._context,
+        """Switch to a fresh V8 isolate, reusing the live Deno supervisor when possible."""
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+
+        has_http_url = self.url is not None and self.url.startswith(("http://", "https://"))
+        can_reuse = (
+            self._context_instance is not None
+            and self._context_instance.is_alive
+            and (not has_http_url or self._module_proxy is not None)
+        )
+
+        context: Optional[DenoContext] = None
+        if can_reuse:
+            assert self._context_instance is not None
+            try:
+                if has_http_url:
+                    assert self.url is not None and self._module_proxy is not None
+                    self._module_proxy.configure(self.url, self._origin_policy)
+                self._context_instance.reset()
+                context = self._context_instance
+                self._fetch_interceptor = None
+                self._module_loader = None
+                self._timer_bridge = None
+            except JSRuntimeError:
+                context = None
+
+        if context is None:
+            self._close_runtime()
+            if has_http_url:
+                assert self.url is not None
+                self._module_proxy = ModuleProxyServer(self._session, self.url, self._origin_policy)
+            import_host = self._module_proxy.host if self._module_proxy is not None else None
+            context = DenoContext(import_host=import_host, warm_standby=True)
+            self._context_instance = context
+
+        self._dom_builder_instance = DOMBuilder(
+            context,
             navigator_languages=self._stealth_config.languages,
         )
         self._executed_scripts_ids = set()
+        self._pending_navigations = []
 
     def _install_fetch_bridge(self) -> None:
         """Expose the supported asynchronous fetch subset to page scripts."""
@@ -160,615 +261,48 @@ class Page:
             self.url,
             self._origin_policy,
         )
-        self._context.eval(
-            """
-            globalThis.__phantom_pending_fetches = [];
-            globalThis.__phantom_fetch_resolvers = Object.create(null);
-            globalThis.__phantom_fetch_id = 0;
-
-            globalThis.__phantom_take_fetches = function () {
-                const pending = globalThis.__phantom_pending_fetches;
-                globalThis.__phantom_pending_fetches = [];
-                return JSON.stringify(pending);
-            };
-
-            globalThis.__phantom_complete_fetch = function (id, resultJson) {
-                const resolver = globalThis.__phantom_fetch_resolvers[id];
-                delete globalThis.__phantom_fetch_resolvers[id];
-                if (!resolver) {
-                    return;
-                }
-                cleanupFetchAbort(resolver);
-
-                const result = JSON.parse(resultJson);
-                if (result.error) {
-                    resolver.reject(new TypeError(result.error));
-                    return;
-                }
-
-                const body = result.text;
-                resolver.resolve({
-                    ok: result.ok,
-                    status: result.status,
-                    url: result.url,
-                    headers: new Headers(result.headers),
-                    text: function () { return Promise.resolve(body); },
-                    json: function () {
-                        try {
-                            return Promise.resolve(JSON.parse(body));
-                        } catch (error) {
-                            return Promise.reject(error);
-                        }
-                    }
-                });
-            };
-
-            function serializeFetchHeaders(headers) {
-                if (!(headers instanceof Headers)) {
-                    return headers;
-                }
-
-                const serialized = Object.create(null);
-                for (const [name, value] of headers) {
-                    serialized[name] = value;
-                }
-                return serialized;
-            }
-
-            function hasFetchHeader(headers, name) {
-                const targetName = String(name).toLowerCase();
-                return Object.keys(headers).some(function (headerName) {
-                    return headerName.toLowerCase() === targetName;
-                });
-            }
-
-            function escapeFormDataName(name) {
-                return String(name).replace(/\\r/g, '%0D').replace(/\\n/g, '%0A').replace(/"/g, '%22');
-            }
-
-            function serializeFormData(formData, headers) {
-                const boundary = '----PhantomCurlFormBoundary' + Math.random().toString(16).slice(2);
-                const chunks = [];
-                for (const [name, value] of formData) {
-                    chunks.push(
-                        '--' + boundary + '\\r\\n'
-                        + 'Content-Disposition: form-data; name="' + escapeFormDataName(name) + '"\\r\\n\\r\\n'
-                        + value + '\\r\\n'
-                    );
-                }
-                chunks.push('--' + boundary + '--\\r\\n');
-
-                const formHeaders = Object.create(null);
-                for (const headerName of Object.keys(headers)) {
-                    formHeaders[headerName] = headers[headerName];
-                }
-                if (!hasFetchHeader(formHeaders, 'Content-Type')) {
-                    formHeaders['content-type'] = 'multipart/form-data; boundary=' + boundary;
-                }
-
-                return {body: chunks.join(''), headers: formHeaders};
-            }
-
-            function cleanupFetchAbort(resolver) {
-                if (resolver.signal && resolver.abortHandler) {
-                    resolver.signal.removeEventListener('abort', resolver.abortHandler);
-                }
-            }
-
-            globalThis.fetch = function fetch(input, init) {
-                return new Promise(function (resolve, reject) {
-                    if (typeof input !== 'string') {
-                        reject(new TypeError('PhantomCurl fetch requires a string URL'));
-                        return;
-                    }
-
-                    const options = init === undefined ? {} : init;
-                    if (options === null || typeof options !== 'object') {
-                        reject(new TypeError('PhantomCurl fetch options must be an object'));
-                        return;
-                    }
-
-                    const signal = options.signal === undefined || options.signal === null ? null : options.signal;
-                    if (signal !== null && !(signal instanceof AbortSignal)) {
-                        reject(new TypeError('PhantomCurl fetch signal must be an AbortSignal'));
-                        return;
-                    }
-                    if (signal !== null && signal.aborted) {
-                        reject(signal.reason);
-                        return;
-                    }
-
-                    const id = ++globalThis.__phantom_fetch_id;
-                    const method = options.method === undefined ? 'GET' : String(options.method);
-                    const rawHeaders = options.headers === undefined ? {} : options.headers;
-                    const headers = serializeFetchHeaders(rawHeaders);
-                    const rawBody = options.body === undefined ? null : options.body;
-                    const serializedFormData = rawBody instanceof FormData
-                        ? serializeFormData(rawBody, headers)
-                        : null;
-                    const body = serializedFormData === null ? rawBody : serializedFormData.body;
-                    const requestHeaders = serializedFormData === null ? headers : serializedFormData.headers;
-                    const abortHandler = function () {
-                        const pendingIndex = globalThis.__phantom_pending_fetches.findIndex(function (request) {
-                            return request.id === id;
-                        });
-                        if (pendingIndex !== -1) {
-                            globalThis.__phantom_pending_fetches.splice(pendingIndex, 1);
-                        }
-                        delete globalThis.__phantom_fetch_resolvers[id];
-                        reject(signal.reason);
-                    };
-                    globalThis.__phantom_fetch_resolvers[id] = {
-                        resolve: resolve,
-                        reject: reject,
-                        signal: signal,
-                        abortHandler: signal === null ? null : abortHandler
-                    };
-                    globalThis.__phantom_pending_fetches.push({
-                        id: id,
-                        url: input,
-                        method: method,
-                        headers: requestHeaders,
-                        body: body
-                    });
-                    if (signal !== null) {
-                        signal.addEventListener('abort', abortHandler, {once: true});
-                    }
-                });
-            };
-            """
-        )
 
     def _install_xhr_bridge(self) -> None:
         """Expose the supported asynchronous XMLHttpRequest subset to page scripts."""
         if self._fetch_interceptor is None:
             return
 
-        self._context.eval(
-            """
-            globalThis.__phantom_pending_xhrs = [];
-            globalThis.__phantom_xhr_instances = Object.create(null);
-            globalThis.__phantom_xhr_id = 0;
-
-            globalThis.__phantom_take_xhrs = function () {
-                const pending = globalThis.__phantom_pending_xhrs;
-                globalThis.__phantom_pending_xhrs = [];
-                return JSON.stringify(pending);
-            };
-
-            function PhantomXMLHttpRequest() {
-                this.readyState = PhantomXMLHttpRequest.UNSENT;
-                this.status = 0;
-                this.statusText = '';
-                this.responseText = '';
-                this.response = '';
-                this.responseURL = '';
-                this.responseType = '';
-                this.onreadystatechange = null;
-                this.onload = null;
-                this.onerror = null;
-                this.onabort = null;
-                this._method = null;
-                this._url = null;
-                this._requestHeaders = Object.create(null);
-                this._responseHeaders = Object.create(null);
-                this._sent = false;
-                this._requestId = null;
-            }
-
-            PhantomXMLHttpRequest.UNSENT = 0;
-            PhantomXMLHttpRequest.OPENED = 1;
-            PhantomXMLHttpRequest.HEADERS_RECEIVED = 2;
-            PhantomXMLHttpRequest.LOADING = 3;
-            PhantomXMLHttpRequest.DONE = 4;
-
-            PhantomXMLHttpRequest.prototype.UNSENT = PhantomXMLHttpRequest.UNSENT;
-            PhantomXMLHttpRequest.prototype.OPENED = PhantomXMLHttpRequest.OPENED;
-            PhantomXMLHttpRequest.prototype.HEADERS_RECEIVED = PhantomXMLHttpRequest.HEADERS_RECEIVED;
-            PhantomXMLHttpRequest.prototype.LOADING = PhantomXMLHttpRequest.LOADING;
-            PhantomXMLHttpRequest.prototype.DONE = PhantomXMLHttpRequest.DONE;
-
-            PhantomXMLHttpRequest.prototype._dispatch = function (type) {
-                const handler = this['on' + type];
-                if (typeof handler === 'function') {
-                    handler.call(this, {type: type, target: this, currentTarget: this});
-                }
-            };
-
-            PhantomXMLHttpRequest.prototype._setReadyState = function (nextState) {
-                this.readyState = nextState;
-                this._dispatch('readystatechange');
-            };
-
-            PhantomXMLHttpRequest.prototype.open = function (method, url, async) {
-                if (async === false) {
-                    throw new TypeError('PhantomCurl XMLHttpRequest only supports asynchronous requests');
-                }
-
-                this._method = String(method);
-                this._url = String(url);
-                this.status = 0;
-                this.statusText = '';
-                this.responseText = '';
-                this.response = '';
-                this.responseURL = '';
-                this._requestHeaders = Object.create(null);
-                this._responseHeaders = Object.create(null);
-                this._sent = false;
-                this._requestId = null;
-                this._setReadyState(PhantomXMLHttpRequest.OPENED);
-            };
-
-            PhantomXMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-                if (this.readyState !== PhantomXMLHttpRequest.OPENED || this._sent) {
-                    throw new Error('setRequestHeader() requires an opened, unsent XMLHttpRequest');
-                }
-
-                const requestedName = String(name);
-                const existingName = Object.keys(this._requestHeaders).find(function (headerName) {
-                    return headerName.toLowerCase() === requestedName.toLowerCase();
-                });
-                const headerName = existingName === undefined ? requestedName : existingName;
-                const headerValue = String(value);
-                this._requestHeaders[headerName] = existingName === undefined
-                    ? headerValue
-                    : this._requestHeaders[headerName] + ', ' + headerValue;
-            };
-
-            PhantomXMLHttpRequest.prototype.send = function (body) {
-                if (this.readyState !== PhantomXMLHttpRequest.OPENED || this._sent) {
-                    throw new Error('send() requires an opened, unsent XMLHttpRequest');
-                }
-                if (body !== undefined && body !== null && typeof body !== 'string') {
-                    throw new TypeError('PhantomCurl XMLHttpRequest currently supports string request bodies only');
-                }
-
-                const id = ++globalThis.__phantom_xhr_id;
-                const headers = Object.create(null);
-                for (const name of Object.keys(this._requestHeaders)) {
-                    headers[name] = this._requestHeaders[name];
-                }
-                const hasContentType = Object.keys(headers).some(function (name) {
-                    return name.toLowerCase() === 'content-type';
-                });
-                if (typeof body === 'string' && !hasContentType) {
-                    headers['content-type'] = 'text/plain;charset=UTF-8';
-                }
-
-                this._sent = true;
-                this._requestId = id;
-                globalThis.__phantom_xhr_instances[id] = this;
-                globalThis.__phantom_pending_xhrs.push({
-                    id: id,
-                    url: this._url,
-                    method: this._method,
-                    headers: headers,
-                    body: body === undefined ? null : body,
-                });
-            };
-
-            PhantomXMLHttpRequest.prototype.abort = function () {
-                if (this._requestId !== null) {
-                    const pendingIndex = globalThis.__phantom_pending_xhrs.findIndex(function (request) {
-                        return request.id === this._requestId;
-                    }, this);
-                    if (pendingIndex !== -1) {
-                        globalThis.__phantom_pending_xhrs.splice(pendingIndex, 1);
-                    }
-                    delete globalThis.__phantom_xhr_instances[this._requestId];
-                }
-
-                this._requestId = null;
-                this._sent = false;
-                if (this.readyState !== PhantomXMLHttpRequest.UNSENT) {
-                    this._setReadyState(PhantomXMLHttpRequest.DONE);
-                    this._dispatch('abort');
-                }
-            };
-
-            PhantomXMLHttpRequest.prototype.getResponseHeader = function (name) {
-                if (this.readyState < PhantomXMLHttpRequest.HEADERS_RECEIVED) {
-                    return null;
-                }
-
-                const requestedName = String(name).toLowerCase();
-                const actualName = Object.keys(this._responseHeaders).find(function (headerName) {
-                    return headerName.toLowerCase() === requestedName;
-                });
-                return actualName === undefined ? null : this._responseHeaders[actualName];
-            };
-
-            PhantomXMLHttpRequest.prototype.getAllResponseHeaders = function () {
-                if (this.readyState < PhantomXMLHttpRequest.HEADERS_RECEIVED) {
-                    return null;
-                }
-                return Object.keys(this._responseHeaders)
-                    .map(function (name) { return name + ': ' + this._responseHeaders[name]; }, this)
-                    .join('\\r\\n');
-            };
-
-            globalThis.__phantom_complete_xhr = function (id, resultJson) {
-                const xhr = globalThis.__phantom_xhr_instances[id];
-                delete globalThis.__phantom_xhr_instances[id];
-                if (!xhr) {
-                    return;
-                }
-
-                xhr._requestId = null;
-                xhr._sent = false;
-                const result = JSON.parse(resultJson);
-                if (result.error) {
-                    xhr.status = 0;
-                    xhr.statusText = '';
-                    xhr.responseText = '';
-                    xhr.response = '';
-                    xhr._setReadyState(PhantomXMLHttpRequest.DONE);
-                    xhr._dispatch('error');
-                    return;
-                }
-
-                xhr.status = result.status;
-                xhr.statusText = '';
-                xhr.responseURL = result.url;
-                xhr._responseHeaders = result.headers;
-                xhr._setReadyState(PhantomXMLHttpRequest.HEADERS_RECEIVED);
-                xhr.responseText = result.text;
-                xhr.response = result.text;
-                xhr._setReadyState(PhantomXMLHttpRequest.LOADING);
-                xhr._setReadyState(PhantomXMLHttpRequest.DONE);
-                xhr._dispatch('load');
-            };
-
-            globalThis.XMLHttpRequest = PhantomXMLHttpRequest;
-            if (globalThis.window) {
-                globalThis.window.XMLHttpRequest = PhantomXMLHttpRequest;
-            }
-            """
-        )
+        self._context.call("network.installXhr")
 
     def _install_navigation_bridge(self) -> None:
-        self._context.eval(
-            """
-            globalThis.__phantom_pending_navigations = [];
-            globalThis.__phantom_take_navigations = function () {
-                const pending = globalThis.__phantom_pending_navigations;
-                globalThis.__phantom_pending_navigations = [];
-                return JSON.stringify(pending)
-            }
-
-            const locationObject = globalThis.location;
-            let currentHref = locationObject.href;
-
-            globalThis.__phantom_set_location_for_history = function (value) {
-                const nextLocation = new URL(String(value), currentHref);
-                if (nextLocation.origin !== locationObject.origin) {
-                    throw new Error('PhantomCurl history only permits same-origin URLs');
-                }
-
-                currentHref = nextLocation.href;
-                locationObject.origin = nextLocation.origin;
-                locationObject.protocol = nextLocation.protocol;
-                locationObject.host = nextLocation.host;
-                locationObject.hostname = nextLocation.hostname;
-                locationObject.port = nextLocation.port;
-                locationObject.pathname = nextLocation.pathname;
-                locationObject.search = nextLocation.search;
-                locationObject.hash = nextLocation.hash;
-                return currentHref;
-            };
-
-            Object.defineProperty(locationObject, "href", {
-                configurable: true,
-                enumerable: true,
-                get() {
-                    return currentHref;
-                },
-                set(value) {
-                    currentHref = String(value);
-                    globalThis.__phantom_pending_navigations.push(currentHref);
-                }
-            });
-
-            locationObject.assign = function (value) {
-                locationObject.href = value;
-            };
-            locationObject.replace = function (value) {
-                locationObject.href = value;
-            };
-            """
-        )
+        """Install location navigation interception for page scripts."""
+        self._context.call("navigation.install")
 
     def _install_history_bridge(self) -> None:
         """Install the JSON-state subset of the History API for SPA routing."""
-        self._context.eval(
-            """
-            function cloneHistoryState(state) {
-                if (state === undefined) {
-                    return null;
-                }
-
-                const serialized = JSON.stringify(state);
-                if (serialized === undefined) {
-                    throw new TypeError('PhantomCurl history state must be JSON-serializable');
-                }
-                return JSON.parse(serialized);
-            }
-
-            const historyEntries = [{
-                state: null,
-                url: globalThis.location.href,
-            }];
-            let historyIndex = 0;
-            const historyObject = {
-                pushState: function (state, unused, url) {
-                    const nextState = cloneHistoryState(state);
-                    const nextUrl = arguments.length < 3 || url === undefined
-                        ? globalThis.location.href
-                        : globalThis.__phantom_set_location_for_history(url);
-
-                    historyEntries.splice(historyIndex + 1);
-                    historyEntries.push({state: nextState, url: nextUrl});
-                    historyIndex = historyEntries.length - 1;
-                },
-                replaceState: function (state, unused, url) {
-                    const nextState = cloneHistoryState(state);
-                    const nextUrl = arguments.length < 3 || url === undefined
-                        ? globalThis.location.href
-                        : globalThis.__phantom_set_location_for_history(url);
-
-                    historyEntries[historyIndex] = {state: nextState, url: nextUrl};
-                },
-                go: function (delta) {
-                    const numericDelta = delta === undefined ? 0 : Number(delta);
-                    if (!Number.isFinite(numericDelta)) {
-                        return;
-                    }
-
-                    const nextIndex = historyIndex + Math.trunc(numericDelta);
-                    if (nextIndex < 0 || nextIndex >= historyEntries.length || nextIndex === historyIndex) {
-                        return;
-                    }
-
-                    historyIndex = nextIndex;
-                    const entry = historyEntries[historyIndex];
-                    globalThis.__phantom_set_location_for_history(entry.url);
-
-                    const event = new globalThis.window.Event('popstate');
-                    event.state = cloneHistoryState(entry.state);
-                    globalThis.window.dispatchEvent(event);
-                },
-                back: function () {
-                    this.go(-1);
-                },
-                forward: function () {
-                    this.go(1);
-                },
-            };
-
-            Object.defineProperty(historyObject, 'length', {
-                enumerable: true,
-                get: function () {
-                    return historyEntries.length;
-                },
-            });
-            Object.defineProperty(historyObject, 'state', {
-                enumerable: true,
-                get: function () {
-                    return cloneHistoryState(historyEntries[historyIndex].state);
-                },
-            });
-
-            globalThis.history = historyObject;
-            globalThis.window.history = historyObject;
-            """
-        )
+        self._context.call("history.install")
 
     def _initialize_form_control_defaults(self) -> None:
         """Synchronize parsed checked attributes with Linkedom control properties."""
-        self._context.eval(
-            """
-            for (const control of globalThis.document.querySelectorAll('input')) {
-                const type = String(control.getAttribute('type') || '').toLowerCase();
-                if ((type === 'checkbox' || type === 'radio') && control.hasAttribute('checked')) {
-                    control.checked = true;
-                }
-            }
-            """
-        )
+        self._context.call("forms.initDefaults")
 
     def _install_document_lifecycle(self) -> None:
         """Install page-load events and the matching document.readyState values."""
-        self._context.eval(
-            """
-            let phantomDocumentReadyState = 'loading';
-            Object.defineProperty(globalThis.document, 'readyState', {
-                configurable: true,
-                enumerable: true,
-                get: function () {
-                    return phantomDocumentReadyState;
-                },
-            });
-
-            globalThis.__phantom_fire_dom_content_loaded = function () {
-                phantomDocumentReadyState = 'interactive';
-                globalThis.document.dispatchEvent(
-                    new globalThis.window.Event('DOMContentLoaded')
-                );
-            };
-            globalThis.__phantom_fire_window_load = function () {
-                phantomDocumentReadyState = 'complete';
-                globalThis.window.dispatchEvent(new globalThis.window.Event('load'));
-            };
-            """
-        )
+        self._context.call("lifecycle.install")
 
     def _finish_document_loading(self) -> None:
         """Dispatch the supported document lifecycle events after page scripts."""
-        self._context.eval("globalThis.__phantom_fire_dom_content_loaded();")
+        self._context.call("lifecycle.fireDomContentLoaded")
         self._drain_runtime()
         self._execute_pending_scripts()
-        self._context.eval("globalThis.__phantom_fire_window_load();")
+        self._context.call("lifecycle.fireWindowLoad")
         self._drain_runtime()
         self._execute_pending_scripts()
 
-    def _install_cookie_bridge(self) -> None:
+    def _install_cookie_bridge(self) -> str:
         """Expose the page-visible portion of the session cookie jar to JavaScript."""
         if self.url is None:
-            return
+            return ""
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
-        self._context.eval(
-            """
-            const phantomCookieStore = {value: ""};
-            globalThis.__phantom_pending_cookie_writes = [];
+        return cookie_string
 
-            globalThis.__phantom_take_cookie_writes = function () {
-                const pending = globalThis.__phantom_pending_cookie_writes;
-                globalThis.__phantom_pending_cookie_writes = [];
-                return JSON.stringify(pending);
-            };
-
-            globalThis.__phantom_replace_document_cookie = function (value) {
-                phantomCookieStore.value = value;
-            };
-
-            Object.defineProperty(globalThis.document, 'cookie', {
-                configurable: true,
-                get: function () {
-                    return phantomCookieStore.value;
-                },
-                set: function (cookie) {
-                    if (typeof cookie !== 'string') {
-                        return;
-                    }
-
-                    const pair = cookie.split(';', 1)[0];
-                    const separator = pair.indexOf('=');
-                    if (separator <= 0) {
-                        return;
-                    }
-
-                    const name = pair.slice(0, separator).trim();
-                    const value = pair.slice(separator + 1);
-                    const values = Object.create(null);
-                    if (phantomCookieStore.value) {
-                        for (const item of phantomCookieStore.value.split('; ')) {
-                            const itemSeparator = item.indexOf('=');
-                            values[item.slice(0, itemSeparator)] = item.slice(itemSeparator + 1);
-                        }
-                    }
-                    values[name] = value;
-                    phantomCookieStore.value = Object.keys(values)
-                        .map(key => key + '=' + values[key])
-                        .join('; ');
-                    globalThis.__phantom_pending_cookie_writes.push(cookie);
-                }
-            });
-            """
-        )
-        self._context.eval(f"globalThis.__phantom_replace_document_cookie({json.dumps(cookie_string)});")
-
-    def _install_local_storage_bridge(self) -> None:
+    def _install_local_storage_bridge(self) -> list:
         """Install the page localStorage facade from the session's origin state."""
         local_storage = self._session.local_storage_for(self.origin)
         local_storage_entries = [
@@ -776,11 +310,9 @@ class Page:
             for name, value in local_storage.items()
         ]
 
-        self._context.eval(
-            f"globalThis.__phantom_install_local_storage({json.dumps(local_storage_entries)});"
-        )
+        return local_storage_entries
 
-    def _install_session_storage_bridge(self) -> None:
+    def _install_session_storage_bridge(self) -> list:
         """Install the page sessionStorage facade from the..."""
         session_storage = self._session_storage.setdefault(self.origin, {})
         session_storage_entries = [
@@ -788,85 +320,63 @@ class Page:
             for name, value in session_storage.items()
         ]
 
-        self._context.eval(
-            f"globalThis.__phantom_install_session_storage({json.dumps(session_storage_entries)});"
-        )
+        return session_storage_entries
 
     def _install_timer_bridge(self) -> None:
         """Install the page-local timer APIs before page scripts run."""
-        self._timer_bridge = TimerBridge(self._context)
+        self._timer_bridge = TimerBridge(self._context, install=False)
 
-    def _flush_cookie_writes(self) -> None:
-        """Persist queued document.cookie writes and refresh the JS-visible value."""
+    def _apply_cookie_writes(self, writes: list[Any]) -> None:
+        """Apply queued ``document.cookie`` writes to the shared cookie jar and refresh JS state."""
         if self.url is None:
             return
-
-        writes = json.loads(self._context.eval("globalThis.__phantom_take_cookie_writes()"))
         for cookie_string in writes:
             if not isinstance(cookie_string, str):
                 raise InterceptorError("cookie bridge received invalid cookie data")
-            self._session.cookies.set_document_cookie(cookie_string, self.url)
+            try:
+                self._session.cookies.set_document_cookie(cookie_string, self.url)
+            except ValueError as error:
+                # Per RFC 6265, browsers silently ignore document.cookie writes
+                # whose domain/path/format does not match the current host.
+                logger.debug("Ignored rejected document.cookie write on %s: %s", self.url, error)
 
         cookie_string = self._session.cookies.document_cookie_string(self.url)
-        self._context.eval(f"globalThis.__phantom_replace_document_cookie({json.dumps(cookie_string)});")
+        self._context.call("cookies.replace", cookie_string)
 
-    def _flush_fetch_requests(self) -> bool:
+    def _process_js_logs(self, console_logs: list[Any]) -> None:
+        for log in console_logs:
+            self.console_messages.append(ConsoleMessage(log["level"], log["text"]))
+
+    def _process_fetches(self, pending) -> bool:
         """Send queued fetch requests and report whether the queue contained work."""
-        if self._fetch_interceptor is None:
+        if self._fetch_interceptor is None or not pending:
             return False
 
-        processed_request = False
-        while True:
-            self._context.execute_pending_jobs()
-            self._flush_cookie_writes()
-            pending = json.loads(self._context.eval("globalThis.__phantom_take_fetches()"))
-            if not pending:
-                return processed_request
+        for request in pending:
+            if not isinstance(request, dict) or not isinstance(request.get("id"), int):
+                raise InterceptorError("fetch bridge received invalid queued request data")
 
-            for request in pending:
-                if not isinstance(request, dict) or not isinstance(request.get("id"), int):
-                    raise InterceptorError("fetch bridge received invalid queued request data")
+            result = self._fetch_interceptor.handle(request)
+            self._sync_document_cookie()
+            self._context.call("network.completeFetch", request["id"], result)
+        return True
 
-                processed_request = True
-                result = self._fetch_interceptor.handle(request)
-                self._flush_cookie_writes()
-                self._context.eval(
-                    "globalThis.__phantom_complete_fetch("
-                    f"{request['id']}, {json.dumps(json.dumps(result))}"
-                    ");"
-                )
-
-    def _flush_xhr_requests(self) -> bool:
+    def _process_xhrs(self, pending: list) -> bool:
         """Send queued XMLHttpRequests and report whether the queue contained work."""
-        if self._fetch_interceptor is None:
+        if self._fetch_interceptor is None or not pending:
             return False
+ 
+        for request in pending:
+            if not isinstance(request, dict) or not isinstance(request.get("id"), int):
+                raise InterceptorError("XMLHttpRequest bridge received invalid queued request data")
 
-        processed_request = False
-        while True:
-            self._context.execute_pending_jobs()
-            self._flush_cookie_writes()
-            pending = json.loads(self._context.eval("globalThis.__phantom_take_xhrs()"))
-            if not pending:
-                return processed_request
+            result = self._fetch_interceptor.handle(request)
+            self._sync_document_cookie()
+            self._context.call("network.completeXhr", request["id"], result)
+        return True
 
-            for request in pending:
-                if not isinstance(request, dict) or not isinstance(request.get("id"), int):
-                    raise InterceptorError("XMLHttpRequest bridge received invalid queued request data")
-
-                processed_request = True
-                result = self._fetch_interceptor.handle(request)
-                self._flush_cookie_writes()
-                self._context.eval(
-                    "globalThis.__phantom_complete_xhr("
-                    f"{request['id']}, {json.dumps(json.dumps(result))}"
-                    ");"
-                )
-
-    def _flush_local_storage_operations(self) -> None:
+    def _apply_local_storage_operations(self, operations: list) -> None:
         """Persist localStorage mutations queued by the current JS context."""
-        raw_operations = self._context.eval("__phantom_take_local_storage_operations()")
-        operations = json.loads(raw_operations)
-
         for operation in operations:
             if not isinstance(operation, dict):
                 raise InterceptorError("localStorage bridge received invalid operation data")
@@ -886,11 +396,8 @@ class Page:
             else:
                 raise InterceptorError("localStorage bridge received invalid operation data")
 
-    def _flush_session_storage_operations(self) -> None:
+    def _apply_session_storage_operations(self, operations: list) -> None:
         """Persist sessionStorage mutations queued by the current JS context"""
-        raw_operations = self._context.eval("__phantom_take_session_storage_operations()")
-        operations = json.loads(raw_operations)
-
         session_storage = self._session_storage.setdefault(self.origin, {})
 
         for operation in operations:
@@ -912,29 +419,52 @@ class Page:
             else:
                 raise InterceptorError("sessionStorage bridge received invalid operation data")
 
-    def _take_pending_navigations(self) -> Optional[str]:
-        pending_navigations = json.loads(self._context.eval("__phantom_take_navigations()"))
+    def _sync_document_cookie(self) -> None:
+        """Push the current origin's ``document.cookie`` string from Python into the JS runtime."""
+        if self.url is None:
+            return
+        
+        cookie_string = self._session.cookies.document_cookie_string(self.url)
+        self._context.call("cookies.replace", cookie_string)
+
+    def _take_pending_navigations(self) -> Optional[NavigationData]:
+        """Consume queued JS navigations and return the last valid HTTP(S) target URL, if any."""
+        if self.url is None or self._context_instance is None:
+            return None
+
+        pending_navigations = self._pending_navigations
+        self._pending_navigations = []
+
         if not pending_navigations:
             return None
 
-        requested_url = pending_navigations[-1]
-        if not isinstance(requested_url, str) or not requested_url:
+        entry = pending_navigations[-1]
+        if not isinstance(entry, dict):
             return None
 
-        if self.url is None:
+        requested_url = entry.get("url")
+        method = entry.get("method", "GET")
+        if not isinstance(requested_url, str) or not requested_url:
+            return None
+        if method not in ("GET", "POST"):
             return None
 
         final_url = urljoin(self.url, requested_url)
 
         if urlsplit(final_url).scheme in ("http", "https"):
-            return final_url
+            return NavigationData(
+                url=final_url,
+                method=method,
+                body=entry.get("body"),
+                content_type=entry.get("contentType"),
+            )
 
         return None
 
     def _follow_queued_navigation(self) -> Optional[Response]:
         """Follow one queued JS navigation after the current JS work is stable."""
-        target_url = self._take_pending_navigations()
-        if target_url is None:
+        navigation_data = self._take_pending_navigations()
+        if navigation_data is None:
             return None
 
         if self._automatic_navigation_depth >= self._MAX_AUTOMATIC_NAVIGATIONS:
@@ -946,49 +476,73 @@ class Page:
             return None
 
         self._automatic_navigation_depth += 1
-        try:
-            return self.goto(target_url)
+        try:    
+            return self._navigate(navigation_data)
         finally:
             self._automatic_navigation_depth -= 1
 
-    def _drain_runtime(self, timeout: float = 0.0) -> None:
+    def _drain_runtime(self, timeout: float = 0.0) -> list[dict[str, str]]:
         """Run microtasks, queued fetches and timers due within ``timeout`` seconds."""
         deadline = time.monotonic() + timeout
         while True:
-            self._flush_local_storage_operations()
-            self._flush_session_storage_operations()
-            processed_network_request = self._flush_fetch_requests()
-            processed_network_request = self._flush_xhr_requests() or processed_network_request
-            self._flush_local_storage_operations()
-            self._flush_session_storage_operations()
-            if processed_network_request:
+            state = self._context.call("page.pollState")
+            if state["localStorageOps"]:
+                self._apply_local_storage_operations(state["localStorageOps"])
+            if state["sessionStorageOps"]:
+                self._apply_session_storage_operations(state["sessionStorageOps"])
+            if state["navigations"]:
+                self._pending_navigations.extend(state["navigations"])
+            if state["cookieWrites"]:
+                self._apply_cookie_writes(state["cookieWrites"])
+            if state["consoleMessages"]:
+                self._process_js_logs(state["consoleMessages"])
+
+            processed_network = self._process_fetches(state["fetches"])
+            processed_network = self._process_xhrs(state["xhrs"]) or processed_network
+            if processed_network:
+                continue 
+
+            if state["dueTimers"]:
+                for timer_id in state["dueTimers"]:
+                    try:
+                        self._context.call("timers.run", int(timer_id))
+                    except JSRuntimeError as error:
+                        if not self._context.is_alive:
+                            raise
+                        logger.warning("Timer callback failed on %s: %s", self.url, error)
+                        self.script_errors.append(error)
                 continue
 
-            if self._timer_bridge is None or not self._timer_bridge.run_due_timers():
-                if self._timer_bridge is None:
-                    return
-                delay = self._timer_bridge.milliseconds_until_next_timer()
-                if delay is None or time.monotonic() + delay / 1000 > deadline:
-                    return
-                time.sleep(delay / 1000)
+            delay = state["nextTimerDelay"]
+
+            if delay is None or time.monotonic() + float(delay) / 1000 > deadline:
+                return state["scripts"] if state["hasDocument"] else []
+            time.sleep(float(delay) / 1000)
 
     def _install_module_loader(self) -> None:
         """Create the page-local module loader before page scripts execute."""
-        if self.url is not None:
+        if self.url is not None and self._module_proxy is not None:
             self._module_loader = ModuleLoader(
                 self._context,
-                self._session,
+                self._module_proxy,
                 self.url,
                 self._origin_policy,
             )
 
-    def _execute_pending_scripts(self) -> None:
+    def _execute_pending_scripts(self, prefetched_scripts: Optional[list[dict[str, str]]] = None) -> None:
+        """Discover and run any unexecuted inline, external, or module scripts in document order."""
+        scripts = prefetched_scripts
         while True:
+            if scripts is None:
+                if self._dom_builder_instance is None or not self._dom_builder_instance.has_document():
+                    return
+                scripts = self._dom_builder.get_scripts()
+
             new_scripts = [
-                script
-                for script in self._dom_builder.get_scripts()
+                script for script in scripts
                 if script["node_id"] not in self._executed_scripts_ids
             ]
+            scripts = None
 
             if not new_scripts:
                 break
@@ -1009,25 +563,26 @@ class Page:
             self._module_loader.execute_inline(entry["content"], entry["node_id"])
         else:
             self._module_loader.execute_external(entry["src"])
-        self._flush_cookie_writes()
         self._drain_runtime()
 
     def _execute_script(self, entry, url):
+        """Execute a single classic or module script entry and record errors in ``script_errors``."""
         is_classic_script = entry["code_type"] != "module"
 
-        self._context.eval(
-            f"""
-            globalThis.__phantom_current_script = globalThis.__phantom_elements[{json.dumps(entry['node_id'])}];
-            globalThis.document.currentScript = {"globalThis.__phantom_current_script" if is_classic_script else "null"};
-            """
-        )
+        self._context.call("dom.setCurrentScript", entry["node_id"], is_classic_script)
         try:
             if entry["code_type"] == "module":
                 try:
                     self._execute_module_script(entry)
+                    if entry["script_type"] == "external":
+                        self._context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
+                        self._drain_runtime()
                 except Exception as e:
                     logger.warning("Module script execution failed on %s: %s", url, e)
                     self.script_errors.append(e)
+                    if entry["script_type"] == "external":
+                        self._context.call("element.dispatchEvent", entry["node_id"], "error", False, False)
+                        self._drain_runtime()
 
             elif entry["script_type"] == "inline":
                 try:
@@ -1047,6 +602,7 @@ class Page:
                     )
                     script_response = self._session.request(script_options)
                     self._context.eval(script_response.text)
+                    self._context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
                     self._drain_runtime()
                 except JSRuntimeError as error:
                     script_error = JSRuntimeError(
@@ -1059,17 +615,74 @@ class Page:
                         script_url, url, script_error,
                     )
                     self.script_errors.append(script_error)
+                    self._context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
+                    self._drain_runtime()
                 except Exception as e:
                     logger.warning(
                         "External script fetch/execution failed on %s (from %s): %s",
                         script_url, url, e,
                     )
                     self.script_errors.append(e)
+                    self._context.call("element.dispatchEvent", entry["node_id"], "error", False, False)
+                    self._drain_runtime()
         finally:
-            self._context.eval(
-                "globalThis.__phantom_current_script = null;"
-                "globalThis.document.currentScript = null;"
-            )
+            self._context.call("dom.setCurrentScript", None, False)
+
+    def _navigate(self, navigation_data: NavigationData) -> Response:
+        """Perform a GET or POST document navigation and initialize the resulting DOM."""
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+
+        previous_url = self.url
+        headers: dict[str, str] = {}
+        if navigation_data.content_type is not None:
+            headers["Content-Type"] = navigation_data.content_type
+        if previous_url:
+            headers["Referer"] = previous_url
+
+        request_options = build_request_options(
+            method=navigation_data.method,
+            url=navigation_data.url,
+            headers=headers or None,
+            data=navigation_data.body,
+        )
+        response = self._session.request(request_options)
+
+        self.url = response.url
+        self.referrer = previous_url or ""
+
+        self._reset_runtime()
+        self._dom_builder.parse_html(response.text, url=self.url, referrer=self.referrer)
+        self.origin = self._dom_builder.origin
+
+        local_storage_entries = self._install_local_storage_bridge()
+        session_storage_entries = self._install_session_storage_bridge()
+        cookie_string = self._install_cookie_bridge()
+
+        self._context.call(
+            "page.init", 
+            {
+                "cookieString": cookie_string,
+                "localStorageEntries": local_storage_entries,
+                "sessionStorageEntries": session_storage_entries,
+            },
+        )
+
+        self._install_timer_bridge()
+        self._install_module_loader()
+        self._install_fetch_bridge()
+
+        self._generation += 1
+
+        self.script_errors = []
+        self.console_messages = []
+
+        self._execute_pending_scripts()
+        self._finish_document_loading()
+
+        self.response = response
+        followed_response = self._follow_queued_navigation()
+        return response if followed_response is None else followed_response
 
     def goto(self, url: str) -> Response:
         """
@@ -1103,43 +716,31 @@ class Page:
             browser does not halt page load on a single script error).
             External <script src="..."> tags are fetched and executed.
         """
-        previous_url = self.url
-
-        request_options = build_request_options(method="GET", url=url)
-        response = self._session.request(request_options)
-
-        self.url = response.url
-        self.referrer = previous_url or ""
-
-        self._reset_runtime()
-        self._dom_builder.parse_html(response.text, url=self.url, referrer=self.referrer)
-        self.origin = self._dom_builder.origin
-
-        self._install_cookie_bridge()
-        self._install_navigation_bridge()
-        self._install_history_bridge()
-        self._initialize_form_control_defaults()
-        self._install_document_lifecycle()
-        self._install_local_storage_bridge()
-        self._install_fetch_bridge()
-        self._install_xhr_bridge()
-        self._install_timer_bridge()
-        self._install_module_loader()
-        self._install_session_storage_bridge()
-
-        self._generation += 1
-
-        self.script_errors = []
-
-        self._execute_pending_scripts()
-        self._finish_document_loading()
-
-        self.response = response
-        followed_response = self._follow_queued_navigation()
-        return response if followed_response is None else followed_response
+        return self._navigate(NavigationData(url=url, method="GET"))
 
     def content(self) -> str:
+        """Return the current serialized HTML document (alias for ``Page.html``)."""
         return self.html
+
+    def save_html(
+        self,
+        path: Union[str, os.PathLike[str]],
+        *,
+        inject_base: bool = True,
+        encoding: str = "utf-8",
+    ) -> Path:
+        """Save the current serialized HTML document to ``path``.
+
+        When ``inject_base`` is ``True`` (the default) and the page has a URL
+        without an existing ``<base>`` tag, a ``<base href="...">`` element is
+        inserted into ``<head>`` in the saved copy only (the live DOM is not
+        mutated) so relative CSS, image, and font URLs resolve properly when
+        opening the saved file in a browser.
+        """
+        markup = prepare_saved_html(self.html, self.url, inject_base=inject_base)
+        target = Path(path)
+        target.write_text(markup, encoding=encoding)
+        return target
 
     def query_selector(self, selector: str) -> Optional[Element]:
         """
@@ -1198,9 +799,68 @@ class Page:
         """Run timers and pending browser tasks for at most ``timeout`` seconds."""
         if timeout < 0:
             raise ValueError("timeout must be non-negative")
+        if self._context_instance is None:
+            return
         self._drain_runtime(timeout)
         self._execute_pending_scripts()
         self._follow_queued_navigation()
+
+    def _wait_until(
+        self,
+        predicate: Callable[[], Optional[T]],
+        timeout: float,
+        timeout_message: str,
+    ) -> T:
+        """Advance the page event loop timer-by-timer until ``predicate`` returns a truthy value."""
+        if timeout < 0:
+            raise ValueError("timeout must be non-negative")
+        if self._closed:
+            raise JSRuntimeError("Cannot use a closed Page")
+        if self._context_instance is None:
+            raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+        deadline = time.monotonic() + timeout
+        while True:
+            result = predicate()
+            if result:
+                return result
+
+            scripts = self._drain_runtime(0.0)
+            self._execute_pending_scripts(prefetched_scripts=scripts)
+            self._follow_queued_navigation()
+
+            result = predicate()
+            if result:
+                return result
+
+            if self._timer_bridge is None:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            delay_ms = self._timer_bridge.milliseconds_until_next_timer()
+            if delay_ms is None:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            if time.monotonic() + delay_ms / 1000.0 > deadline:
+                raise WaitTimeoutError(timeout_message, timeout=timeout)
+
+            if delay_ms > 0:
+                time.sleep(delay_ms / 1000.0)
+
+    def wait_for_selector(self, selector: str, timeout: float = 5.0) -> Element:
+        """Wait up to ``timeout`` seconds for an element matching ``selector`` to appear."""
+        return self._wait_until(
+            lambda: self.query_selector(selector),
+            timeout=timeout,
+            timeout_message=f"Timed out after {timeout}s waiting for selector {selector!r}",
+        )
+
+    def wait_for_function(self, js_expression: str, timeout: float = 5.0) -> Any:
+        """Wait up to ``timeout`` seconds for ``js_expression`` to evaluate to a truthy value."""
+        return self._wait_until(
+            lambda: self._context.eval(js_expression),
+            timeout=timeout,
+            timeout_message=f"Timed out after {timeout}s waiting for js expression: {js_expression[:500]!r}...",
+        )
 
     def eval(self, js_code: str) -> Any:
         """Alias for :meth:`evaluate`, retained for a concise interactive API."""
