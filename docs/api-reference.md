@@ -1,23 +1,35 @@
-# PhantomCurl API Reference
+# API Reference
 
-This guide documents the public synchronous and asynchronous APIs exported from `phantom_curl`.
+All public symbols are exported directly from `phantom_curl`:
 
 ```python
 from phantom_curl import (
+    # Clients, pages, elements
     PhantomClient,
     AsyncPhantomClient,
     Page,
     AsyncPage,
     Element,
     AsyncElement,
+    # Models
     StealthConfig,
     RetryConfig,
     OriginPolicy,
     ProxyConfig,
-    StorageState,
+    RequestOptions,
     Response,
     Cookie,
+    StorageState,
     ConsoleMessage,
+    # Exceptions
+    PhantomError,
+    ConnectionRejectedError,
+    RequestTimeoutError,
+    HTTPError,
+    DOMBuildError,
+    JSRuntimeError,
+    StaleElementError,
+    WaitTimeoutError,
 )
 ```
 
@@ -25,132 +37,174 @@ from phantom_curl import (
 
 ## Configuration Models
 
-All configuration models are immutable (`@dataclass(frozen=True, slots=True)`). Use `dataclasses.replace()` to derive variants without mutating shared instances.
+All configuration and response models are frozen dataclasses (`@dataclass(frozen=True, slots=True)`). Use `dataclasses.replace()` to derive variants safely.
 
 ### `StealthConfig`
-Controls TLS impersonation and baseline browser identity.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `impersonate` | `str` | `"chrome"` | `curl_cffi` TLS/HTTP2 browser profile (e.g. `"chrome"`, `"safari"`). |
-| `languages` | `tuple[str, ...]` | `("en-US", "en")` | Exposed via `navigator.languages` and `navigator.language`. |
-| `extra_headers` | `Mapping[str, str]` | `{}` | Default HTTP headers added to every request in the session. |
+| `impersonate` | `str` | `"chrome"` | `curl_cffi` TLS/HTTP2 impersonation profile (e.g. `"chrome"`, `"safari"`). |
+| `spoof_canvas` | `bool` | `True` | Reserved configuration flag for canvas spoofing. |
+| `spoof_webgl` | `bool` | `True` | Reserved configuration flag for WebGL spoofing. |
+| `spoof_navigator` | `bool` | `True` | Enables browser-like `navigator` properties inside the JS runtime. |
+| `languages` | `tuple[str, ...]` | `("en-US", "en")` | Valid BCP-47 language tags exposed via `navigator.languages`. |
+| `timezone` | `Optional[str]` | `None` | Optional timezone identifier. |
+| `extra_headers` | `Mapping[str, str]` | `{}` | Default headers appended to every request (frozen as `MappingProxyType`). |
 
 ### `RetryConfig`
-Controls automatic retries for transient network errors and selected HTTP status codes.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `max_attempts` | `int` | `1` | Total attempts (`1` disables retries). |
+| `max_attempts` | `int` | `1` | Total attempts (`>= 1`; `1` disables retries). |
 | `backoff_factor` | `float` | `0.25` | Exponential delay base: `backoff_factor * 2^(retry - 1)`. |
-| `retry_status_codes` | `FrozenSet[int]` | `{408, 429, 500, 502, 503, 504}` | Status codes eligible for retry. |
-| `allowed_methods` | `FrozenSet[str]` | `{"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}` | HTTP methods eligible for status retries. |
+| `retry_status_codes` | `FrozenSet[int]` | `{408, 429, 500, 502, 503, 504}` | HTTP status codes eligible for retry. |
+| `allowed_methods` | `FrozenSet[str]` | `{"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}` | HTTP methods eligible for status retries (`POST` is excluded by default). |
 
 ### `OriginPolicy`
-Controls which origins page JavaScript (`fetch()`, `XMLHttpRequest`, and ES modules) may contact. Same-origin requests are always permitted.
 
-```python
-OriginPolicy()                                          # same-origin only (default)
-OriginPolicy(allowed_origins={"https://api.site.com"})  # explicit allowlist
-OriginPolicy(allow_all_origins=True)                    # allow any HTTP(S) origin
-```
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `allowed_origins` | `FrozenSet[str]` | `frozenset()` | Explicit allowlist of `scheme://host[:port]` origins (cannot be combined with `allow_all_origins=True`). |
+| `allow_all_origins` | `bool` | `False` | When `True`, permits page JS to contact any HTTP(S) origin. |
 
 ### `ProxyConfig`
-Structured proxy configuration (strings like `"http://user:pass@127.0.0.1:8080"` are also accepted anywhere `proxy=` or `proxies=` is supported).
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `host` | `str` | *(required)* | Proxy hostname or IP address. |
+| `port` | `int` | *(required)* | Proxy port (`1..65535`). |
+| `username` | `Optional[str]` | `None` | Optional proxy username. |
+| `password` | `Optional[str]` | `None` | Optional proxy password (requires `username`). |
+| `scheme` | `str` | `"http"` | One of `"http"`, `"https"`, `"socks4"`, `"socks5"`, `"socks5h"`. |
+
+Property: `proxy.url -> str` returns the formatted URL (with URL-encoded credentials).
+
+### `Response`
+
+| Member | Type | Description |
+| --- | --- | --- |
+| `url` | `str` | Final URL after any redirects. |
+| `status_code` | `int` | HTTP status code. |
+| `ok` | `bool` | `True` when `200 <= status_code < 300`. |
+| `headers` | `Mapping[str, str]` | Case-insensitive read-only header mapping. |
+| `cookies` | `tuple[Cookie, ...]` | Cookies returned by this response. |
+| `text` | `str` | Decoded response body. |
+| `content` | `bytes` | Raw response bytes. |
+| `elapsed` | `float` | Elapsed request duration in seconds. |
+| `json()` | `Any` | Parses `text` as JSON. |
+| `raise_for_status()` | `None` | Raises `HTTPError` when `status_code >= 400`. |
+
+### `Cookie`, `StorageState`, `ConsoleMessage`
+
+- **`Cookie`:** `name`, `value`, `domain`, `path`, `expires`, `secure`, `http_only`, `same_site`.
+- **`StorageState`:** `cookies: tuple[Cookie, ...]`, `origins: tuple[OriginStorage, ...]`. Serialization: `state.to_dict()`, `state.to_json()`, `StorageState.from_dict(data)`, `StorageState.from_json(raw)`.
+- **`ConsoleMessage`:** `log_level: str` (`"log"`, `"info"`, `"warn"`, `"error"`, `"debug"`), `text: str`.
 
 ---
 
 ## `PhantomClient` & `AsyncPhantomClient`
 
-Both clients share the same constructor and HTTP methods, with `AsyncPhantomClient` exposing `async def` request/close methods and `async with`.
+### Constructor
 
 ```python
-# Synchronous
-with PhantomClient(
-    stealth_config=StealthConfig(impersonate="chrome"),
-    retry_config=RetryConfig(max_attempts=3),
-    origin_policy=OriginPolicy(allow_all_origins=True),
-) as client:
-    resp = client.get("https://example.com", params={"q": "1"}, max_attempts=2)
-    page = client.new_page("https://example.com")
+PhantomClient(
+    stealth_config: Optional[StealthConfig] = None,
+    retry_config: Optional[RetryConfig] = None,
+    origin_policy: Optional[OriginPolicy] = None,
+)
 
-# Asynchronous
-async with AsyncPhantomClient(
-    stealth_config=StealthConfig(impersonate="chrome"),
-    retry_config=RetryConfig(max_attempts=3),
-    origin_policy=OriginPolicy(allow_all_origins=True),
-) as client:
-    resp = await client.get("https://example.com", params={"q": "1"})
-    async with client.new_page() as page:
-        await page.goto("https://example.com")
+AsyncPhantomClient(
+    stealth_config: Optional[StealthConfig] = None,
+    retry_config: Optional[RetryConfig] = None,
+    origin_policy: Optional[OriginPolicy] = None,
+)
 ```
 
 ### HTTP Methods
-- `get(url, params=None, headers=None, cookies=None, timeout=30.0, allow_redirects=True, verify=True, proxy=None, proxies=None, max_attempts=None, retry_config=None)`
-- `head(...)`, `options(...)` (default `allow_redirects=True`)
-- `post(url, data=None, json=None, ..., allow_redirects=False)`
-- `put(...)`, `patch(...)`, `delete(...)` (default `allow_redirects=False`)
-- `AsyncPhantomClient.request(method, url, *, ...)` — generic HTTP method entry point.
 
-### Session & Storage State
-- `client.cookies` — live mutable view of session cookies (`dict`-like indexing, `.set()`, `.delete()`, `.to_cookies()`).
-- `client.export_storage_state() -> StorageState` — JSON-serializable snapshot (`state.to_json()`, `StorageState.from_json(raw)`).
-- `client.import_storage_state(state, *, clear_existing=True)` — restore or merge cookies and origin-scoped `localStorage`.
-- `client.new_page()` — creates a `Page` (or `AsyncPage`) sharing the client's cookies and `localStorage`; automatically closed when the client closes.
+All request methods accept `headers`, `cookies`, `timeout=30.0`, `allow_redirects`, `verify=True`, `proxy=None`, `proxies=None`, `max_attempts=None`, and `retry_config=None`.
+
+| Method | Extra parameters | Default `allow_redirects` |
+| --- | --- | --- |
+| `get(url, ...)` / `head` / `options` | `params=None` | `True` |
+| `post(url, ...)` / `put` / `patch` | `data=None, json=None` | `False` |
+| `delete(url, ...)` | — | `False` |
+| `AsyncPhantomClient.request(method, url, *, ...)` | `params=None, data=None, json=None` | `True` |
+
+### Session & Page Management
+
+| Member | `PhantomClient` | `AsyncPhantomClient` |
+| --- | --- | --- |
+| Context manager | `with client:` | `async with client:` |
+| Close | `client.close()` | `await client.close()` |
+| Create page | `client.new_page(url=None) -> Page` | `client.new_page() -> AsyncPage` |
+| Live cookies | `client.cookies` (`SessionCookies`) | `client.cookies` (`SessionCookies`) |
+| Export state | `client.export_storage_state() -> StorageState` | `client.export_storage_state() -> StorageState` |
+| Import state | `client.import_storage_state(state, *, clear_existing=True)` | `client.import_storage_state(state, *, clear_existing=True)` |
 
 ---
 
 ## `Page` & `AsyncPage`
 
+### Navigation, DOM, Waiting & Snapshots
+
 | Operation | `Page` (sync) | `AsyncPage` (`asyncio`) |
 | --- | --- | --- |
-| Navigate | `page.goto(url)` | `await page.goto(url)` |
-| Serialized HTML | `page.html` / `page.content()` | `await page.html()` / `await page.content()` |
-| Document title | `page.title` | `await page.title()` |
-| Body text | `page.text` | `await page.text()` |
-| Query one / all | `page.query_selector(sel)` / `query_selector_all(sel)` | `await page.query_selector(sel)` / `await page.query_selector_all(sel)` |
-| Evaluate JS | `page.evaluate(code)` / `page.eval(code)` | `await page.evaluate(code)` / `await page.eval(code)` |
-| Wait for selector | `page.wait_for_selector(sel, timeout=5.0)` | `await page.wait_for_selector(sel, timeout=5.0)` |
-| Wait for JS truthy | `page.wait_for_function(expr, timeout=5.0)` | `await page.wait_for_function(expr, timeout=5.0)` |
+| Navigate | `page.goto(url) -> Response` | `await page.goto(url) -> Response` |
+| Serialized HTML | `page.html` / `page.content() -> str` | `await page.html()` / `await page.content() -> str` |
+| Document title | `page.title -> str` | `await page.title() -> str` |
+| Body text | `page.text -> str` | `await page.text() -> str` |
+| `<body>` / `<head>` | `page.body` / `page.head` | `await page.body()` / `await page.head()` |
+| Query one | `page.query_selector(selector) -> Optional[Element]` | `await page.query_selector(selector) -> Optional[AsyncElement]` |
+| Query all | `page.query_selector_all(selector) -> list[Element]` | `await page.query_selector_all(selector) -> list[AsyncElement]` |
+| Evaluate JS | `page.evaluate(js)` / `page.eval(js)` | `await page.evaluate(js)` / `await page.eval(js)` |
+| Wait for selector | `page.wait_for_selector(selector, timeout=5.0) -> Element` | `await page.wait_for_selector(selector, timeout=5.0) -> AsyncElement` |
+| Wait for JS truthy | `page.wait_for_function(expr, timeout=5.0) -> Any` | `await page.wait_for_function(expr, timeout=5.0) -> Any` |
 | Drain timers | `page.run_event_loop(timeout=0.0)` | `await page.run_event_loop(timeout=0.0)` |
-| Save HTML snapshot | `page.save_html(path, inject_base=True)` | `await page.save_html(path, inject_base=True)` |
+| Save HTML snapshot | `page.save_html(path, *, inject_base=True, encoding="utf-8") -> Path` | `await page.save_html(path, *, inject_base=True, encoding="utf-8") -> Path` |
 | Close runtime | `page.close()` / `with page:` | `await page.close()` / `async with page:` |
 
-**Synchronous metadata available on both `Page` and `AsyncPage`:**
-- `page.url`, `page.origin`, `page.referrer`
-- `page.response`, `page.status_code`, `page.ok`, `page.is_loaded`
-- `page.script_errors: list[Exception]`
-- `page.console_messages: list[ConsoleMessage]` (`msg.log_level`, `msg.text`)
+### Synchronous Metadata (Same on `Page` & `AsyncPage`)
+
+- `page.url: Optional[str]` — final URL of the loaded document.
+- `page.origin: str` — normalized document origin (`"https://host[:port]"` or `"null"`).
+- `page.referrer: str` — previous page URL sent as `Referer`.
+- `page.response: Optional[Response]` — raw HTTP `Response` of the last navigation.
+- `page.status_code: Optional[int]`, `page.ok: Optional[bool]`, `page.is_loaded: bool`.
+- `page.script_errors: list[Exception]` — errors recorded from page scripts and timers.
+- `page.console_messages: list[ConsoleMessage]` — `console.*` entries captured since the last navigation.
 
 ---
 
 ## `Element` & `AsyncElement`
 
-DOM node proxies validated against the page's navigation generation (using a stale element after navigation raises `StaleElementError`).
-
 | Operation | `Element` (sync) | `AsyncElement` (`asyncio`) |
 | --- | --- | --- |
-| Text content | `el.text` | `await el.text()` |
-| Inner / outer HTML | `el.inner_html` / `el.html` | `await el.inner_html()` / `await el.html()` |
-| Attributes | `el.attrs` / `el.get_attribute(name)` | `await el.attrs()` / `await el.get_attribute(name)` |
+| Text (`textContent`) | `el.text -> str` | `await el.text() -> str` |
+| Inner HTML | `el.inner_html -> str` | `await el.inner_html() -> str` |
+| Outer HTML | `el.html -> str` | `await el.html() -> str` |
+| All attributes | `el.attrs -> dict[str, str]` | `await el.attrs() -> dict[str, str]` |
+| Single attribute | `el.get_attribute(name) -> Optional[str]` | `await el.get_attribute(name) -> Optional[str]` |
 | Click | `el.click()` | `await el.click()` |
-| Type into input | `el.type(text)` | `await el.type(text)` |
-| Press key / shortcut | `el.press("Enter")` / `el.press("Control+A")` | `await el.press("Enter")` |
-| Custom DOM event | `el.dispatch_event(type, bubbles=True, cancelable=True)` | `await el.dispatch_event(...)` |
-
-### Supported `press(key)` behavior
-- Dispatches `KeyboardEvent` (`keydown` → optional `keypress` → default action → `keyup`) with `key`, `code`, `keyCode`, `which`, and modifier flags (`ctrlKey`, `shiftKey`, `altKey`, `metaKey`).
-- Supports named keys (`Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Space`, `ArrowUp`/`Down`/`Left`/`Right`, `Home`, `End`, `PageUp`, `PageDown`, `Insert`, `F1`–`F12`), printable characters, and modifier combos (`Control+A`, `Shift+Tab`, etc.).
-- Default actions (unless cancelled with `event.preventDefault()`):
-  - `Enter` inside an `<input>`/`<select>` submits the enclosing `GET` or `POST` `<form>`.
-  - `Enter` or `Space` on `<button>` / submit `<input>`, or `Enter` on `<a href>`, triggers a click.
-  - `Enter` in `<textarea>` appends a newline; printable keys and `Backspace` update text control values and dispatch `input`.
+| Type text | `el.type(text)` | `await el.type(text)` |
+| Press key / shortcut | `el.press(key)` | `await el.press(key)` |
+| Dispatch custom event | `el.dispatch_event(event_type, *, bubbles=True, cancelable=True) -> bool` | `await el.dispatch_event(event_type, *, bubbles=True, cancelable=True) -> bool` |
+| Metadata (sync) | `el.selector`, `el.created_url` | `el.selector`, `el.created_url` |
 
 ---
 
-## Exceptions
+## Exception Hierarchy
 
-All library exceptions inherit from `PhantomError`:
-- `NetworkError`, `RequestTimeoutError`, `ConnectionRejectedError`, `HTTPError`
-- `EngineInitError`, `JSRuntimeError`, `DOMBuildError`, `InterceptorError`
-- `StaleElementError`, `WaitTimeoutError`
+```text
+PhantomError
+├── NetworkError
+│   ├── RequestTimeoutError
+│   ├── ConnectionRejectedError
+│   └── HTTPError              (.status_code, .url)
+├── EngineInitError
+├── JSRuntimeError             (.js_stack, .source)
+├── DOMBuildError              (.html_snippet)
+├── InterceptorError
+├── StaleElementError          (.selector, .created_url, .current_url, .created_generation, .current_generation)
+└── WaitTimeoutError           (.timeout)
+```

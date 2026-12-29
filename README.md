@@ -1,5 +1,11 @@
 # 🕵️‍♂️ PhantomCurl
 
+[![PyPI version](https://img.shields.io/pypi/v/phantom-curl.svg)](https://pypi.org/project/phantom-curl/)
+[![Python versions](https://img.shields.io/pypi/pyversions/phantom-curl.svg)](https://pypi.org/project/phantom-curl/)
+[![CI](https://github.com/Vislyy/phantom-curl/actions/workflows/ci.yml/badge.svg)](https://github.com/Vislyy/phantom-curl/actions/workflows/ci.yml)
+[![Docs](https://img.shields.io/badge/docs-MkDocs%20Material-526CFE.svg)](https://vislyy.github.io/phantom-curl/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Vislyy/phantom-curl/blob/main/LICENSE)
+
 **PhantomCurl** is a Python library for HTTP requests with TLS impersonation and a lightweight HTML/JavaScript environment powered by `curl_cffi`, **Deno**, and **Linkedom**.
 
 No Selenium, Playwright, or full browser binary. It can parse a page, run classic scripts and native V8 ES modules inside a sandboxed Deno subprocess, and inspect or modify its DOM from Python. It deliberately implements a documented browser-like subset rather than claiming to replace a full browser.
@@ -115,9 +121,15 @@ PhantomCurl currently consists of three implemented layers, each available in bo
 
 ## 📚 Documentation
 
-- [API Reference](https://github.com/Vislyy/phantom-curl/blob/main/docs/api-reference.md) — full sync & async API, configuration models, `press()`, and exceptions.
+Full documentation site: **[https://vislyy.github.io/phantom-curl/](https://vislyy.github.io/phantom-curl/)**
+
+- [Getting Started](https://github.com/Vislyy/phantom-curl/blob/main/docs/getting-started.md) — installation and core configuration models.
+- [Synchronous Guide](https://github.com/Vislyy/phantom-curl/blob/main/docs/guides/sync.md) — `PhantomClient`, `Page`, `Element`, forms, `press()`, and waiting helpers.
 - [Async Usage Guide](https://github.com/Vislyy/phantom-curl/blob/main/docs/async-guide.md) — parallel requests, `asyncio.Semaphore` tab pools, warm page reuse, and `StorageState`.
+- [Browser & Web APIs](https://github.com/Vislyy/phantom-curl/blob/main/docs/browser-apis.md) — exact compatibility matrix and Deno sandbox guarantees.
+- [API Reference](https://github.com/Vislyy/phantom-curl/blob/main/docs/api-reference.md) — full sync & async reference, models, and exceptions.
 - [Architecture](https://github.com/Vislyy/phantom-curl/blob/main/docs/architecture.md) — Deno V8 sandbox, IPC, ES-module proxy, and Sans-I/O internals.
+- [Troubleshooting & FAQ](https://github.com/Vislyy/phantom-curl/blob/main/docs/troubleshooting.md) — common errors, `OriginPolicy`, Windows event loop, and RAM tuning.
 
 ## Learning path
 
