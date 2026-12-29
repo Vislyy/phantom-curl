@@ -130,6 +130,7 @@ const LINKEDOM_DOM_GLOBALS = [
   "CharacterData",
   "MutationObserver",
   "DOMParser",
+  "customElements",
 ] as const;
 
 const DEFAULT_DISPLAY_BY_TAG: Record<string, string> = {
@@ -529,7 +530,9 @@ function buildIntersectionEntry(target: unknown): IntersectionObserverEntryLike 
   }
 
   const isIntersecting = !hidden;
-  const intersectionRect = isIntersecting ? boundingClientRect : makeRect(0, 0, 0, 0);
+  const intersectionRect = isIntersecting
+    ? makeRect(boundingClientRect.x, boundingClientRect.y, boundingClientRect.width, boundingClientRect.height)
+    : makeRect(0, 0, 0, 0);
 
   return {
     time: typeof performance !== "undefined" ? performance.now() : Date.now(),
@@ -908,6 +911,79 @@ function installPerformanceTiming(): void {
       enumerable: true,
     });
   }
+
+  // Allow Navigation Timing mark names (e.g. "navigationStart" used by Next.js)
+  // in performance.measure() without throwing SyntaxError in Deno workers.
+  const origMeasure = perf.measure;
+  if (typeof origMeasure === "function") {
+    const navTimingNames = new Set([
+      "navigationStart",
+      "unloadEventStart",
+      "unloadEventEnd",
+      "redirectStart",
+      "redirectEnd",
+      "fetchStart",
+      "domainLookupStart",
+      "domainLookupEnd",
+      "connectStart",
+      "connectEnd",
+      "secureConnectionStart",
+      "requestStart",
+      "responseStart",
+      "responseEnd",
+      "domLoading",
+      "domInteractive",
+      "domContentLoadedEventStart",
+      "domContentLoadedEventEnd",
+      "domComplete",
+      "loadEventStart",
+      "loadEventEnd",
+    ]);
+    const normalizeMark = (mark: unknown): unknown => {
+      if (typeof mark === "string" && navTimingNames.has(mark)) {
+        return 0;
+      }
+      return mark;
+    };
+    perf.measure = function (
+      name: string,
+      startOrOptions?: unknown,
+      endMark?: unknown,
+    ): unknown {
+      try {
+        if (startOrOptions !== null && typeof startOrOptions === "object") {
+          const opts = { ...(startOrOptions as Record<string, unknown>) };
+          if ("start" in opts) {
+            opts.start = normalizeMark(opts.start);
+          }
+          if ("end" in opts) {
+            opts.end = normalizeMark(opts.end);
+          }
+          return (origMeasure as (...args: unknown[]) => unknown).call(perf, name, opts);
+        }
+        const normalizedStart = normalizeMark(startOrOptions);
+        const normalizedEnd = normalizeMark(endMark);
+        if (normalizedEnd !== undefined) {
+          return (origMeasure as (...args: unknown[]) => unknown).call(perf, name, normalizedStart, normalizedEnd);
+        }
+        if (normalizedStart !== undefined) {
+          return (origMeasure as (...args: unknown[]) => unknown).call(perf, name, normalizedStart);
+        }
+        return (origMeasure as (...args: unknown[]) => unknown).call(perf, name);
+      } catch {
+        return {
+          name: String(name),
+          entryType: "measure",
+          startTime: 0,
+          duration: 0,
+          detail: null,
+          toJSON() {
+            return { name: String(name), entryType: "measure", startTime: 0, duration: 0 };
+          },
+        };
+      }
+    };
+  }
 }
 
 export function installBrowserApis(): void {
@@ -947,6 +1023,24 @@ export function installBrowserApis(): void {
       );
     };
     g.cancelAnimationFrame = (id: unknown): void => {
+      const clearTimeoutFn = g.clearTimeout as (timerId: unknown) => void;
+      clearTimeoutFn(id);
+    };
+  }
+
+  if (typeof g.requestIdleCallback !== "function") {
+    g.requestIdleCallback = (callback: unknown): number => {
+      if (typeof callback !== "function") {
+        throw new TypeError("requestIdleCallback requires a function callback");
+      }
+      const cb = callback as (deadline: { didTimeout: boolean; timeRemaining: () => number }) => void;
+      const setTimeoutFn = g.setTimeout as (fn: () => void, ms: number) => number;
+      return setTimeoutFn(
+        () => cb({ didTimeout: false, timeRemaining: () => 50 }),
+        0,
+      );
+    };
+    g.cancelIdleCallback = (id: unknown): void => {
       const clearTimeoutFn = g.clearTimeout as (timerId: unknown) => void;
       clearTimeoutFn(id);
     };

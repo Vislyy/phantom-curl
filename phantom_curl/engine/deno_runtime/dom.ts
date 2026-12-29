@@ -96,11 +96,14 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "Image",
   "requestAnimationFrame",
   "cancelAnimationFrame",
+  "requestIdleCallback",
+  "cancelIdleCallback",
   "matchMedia",
   "getComputedStyle",
   "IntersectionObserver",
   "ResizeObserver",
   "KeyboardEvent",
+  "customElements",
   "MediaStream",
   "Audio",
   "HTMLDialogElement",
@@ -318,6 +321,13 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
         return true;
       },
     };
+  }
+
+  if (typeof docRecord.elementFromPoint !== "function") {
+    docRecord.elementFromPoint = () => null;
+  }
+  if (typeof docRecord.elementsFromPoint !== "function") {
+    docRecord.elementsFromPoint = () => [];
   }
 
   installDocumentWrite(document);

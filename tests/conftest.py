@@ -214,6 +214,28 @@ class _TestHandler(BaseHTTPRequestHandler):
             self._send(200, body, "text/html")
             return
 
+        if parsed.path == "/importmap-page/":
+            body = b"""
+                <html><head>
+                    <script type="importmap">
+                    {
+                        "imports": {
+                            "@phantom/math": "/modules/math.js",
+                            "@mods/": "/modules/"
+                        }
+                    }
+                    </script>
+                </head><body>
+                    <script type="module">
+                        import { answer } from '@phantom/math';
+                        import { answer as prefixedAnswer } from '@mods/math.js';
+                        document.body.setAttribute('importmap-answer', String(answer) + ':' + String(prefixedAnswer));
+                    </script>
+                </body></html>
+            """
+            self._send(200, body, "text/html")
+            return
+
         if parsed.path == "/missing-module-page/":
             body = b"""
                 <html><body>

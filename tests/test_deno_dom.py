@@ -283,7 +283,9 @@ def test_dom_observers_scroll_css_and_dialogs():
 
         assert result["ioMargin"] == "10px"
         assert result["ioThresholds"] == [0, 0.5, 1]
-        assert result["ioRecords"] == []
+        assert len(result["ioRecords"]) == 1
+        assert result["ioRecords"][0]["isIntersecting"] is True
+        assert result["ioRecords"][0]["intersectionRatio"] == 1
         assert result["scrollX"] == 120
         assert result["scrollY"] == 200
         assert result["pageYOffset"] == 200

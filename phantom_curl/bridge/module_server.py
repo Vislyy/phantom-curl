@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import re
 import threading
 from typing import Optional
 from urllib.parse import urljoin, urlsplit
@@ -25,13 +27,24 @@ from phantom_curl.utils.request_builder import build_request_options
 
 
 class _BaseModuleProxy:
-    """Shared URL mapping, origin validation, and inline module registry."""
+    """Shared URL mapping, origin validation, import-map resolution, and inline module registry."""
+
+    _STATIC_IMPORT_RE = re.compile(
+        r"""(\b(?:import|export)\b[^;'"]*?\bfrom\s*)(["'])([^"']+)\2""",
+    )
+    _SIDE_EFFECT_IMPORT_RE = re.compile(
+        r"""(\bimport\s*)(["'])([^"']+)\2""",
+    )
+    _DYNAMIC_IMPORT_RE = re.compile(
+        r"""(\bimport\s*\(\s*)(["'])([^"']+)\2(\s*\))""",
+    )
 
     def __init__(self, page_url: str, origin_policy: OriginPolicy) -> None:
         self._page_url = page_url
         self._page_origin = self.origin(page_url)
         self._origin_policy = origin_policy
         self._inline_modules: dict[str, str] = {}
+        self._import_map: dict[str, str] = {}
         self.requested_urls: list[str] = []
         self.last_error: Optional[PhantomError] = None
         self.port: int = 0
@@ -44,8 +57,67 @@ class _BaseModuleProxy:
         self._page_origin = self.origin(page_url)
         self._origin_policy = origin_policy
         self._inline_modules.clear()
+        self._import_map.clear()
         self.last_error = None
         self.requested_urls = []
+
+    def register_import_map(self, raw_json: str) -> None:
+        """Parse a ``<script type="importmap">`` JSON payload and register its ``imports`` entries."""
+        try:
+            parsed = json.loads(raw_json)
+        except (ValueError, TypeError):
+            return
+        if not isinstance(parsed, dict):
+            return
+        imports = parsed.get("imports")
+        if not isinstance(imports, dict):
+            return
+        for specifier, target in imports.items():
+            if not isinstance(specifier, str) or not specifier or not isinstance(target, str) or not target:
+                continue
+            resolved = urljoin(self._page_url, target)
+            if urlsplit(resolved).scheme in {"http", "https"}:
+                self._import_map[specifier] = resolved
+
+    def _resolve_mapped_specifier(self, specifier: str) -> Optional[str]:
+        """Resolve a bare module specifier through the registered import map to a proxy URL."""
+        if not self._import_map:
+            return None
+        if specifier in self._import_map:
+            return self.url_for(self._import_map[specifier])
+
+        best_prefix = ""
+        best_target = ""
+        for key, target in self._import_map.items():
+            if key.endswith("/") and specifier.startswith(key) and len(key) > len(best_prefix):
+                best_prefix = key
+                best_target = target
+        if best_prefix:
+            suffix = specifier[len(best_prefix) :]
+            return self.url_for(urljoin(best_target, suffix))
+        return None
+
+    def rewrite_module_source(self, source: str) -> str:
+        """Rewrite bare specifiers declared in ``<script type="importmap">`` to local proxy URLs."""
+        if not self._import_map:
+            return source
+
+        def _replace_three(match: re.Match[str]) -> str:
+            mapped = self._resolve_mapped_specifier(match.group(3))
+            if mapped is None:
+                return match.group(0)
+            return f"{match.group(1)}{match.group(2)}{mapped}{match.group(2)}"
+
+        def _replace_dynamic(match: re.Match[str]) -> str:
+            mapped = self._resolve_mapped_specifier(match.group(3))
+            if mapped is None:
+                return match.group(0)
+            return f"{match.group(1)}{match.group(2)}{mapped}{match.group(2)}{match.group(4)}"
+
+        rewritten = self._STATIC_IMPORT_RE.sub(_replace_three, source)
+        rewritten = self._SIDE_EFFECT_IMPORT_RE.sub(_replace_three, rewritten)
+        rewritten = self._DYNAMIC_IMPORT_RE.sub(_replace_dynamic, rewritten)
+        return rewritten
 
     @staticmethod
     def origin(url: str) -> str:
@@ -87,7 +159,7 @@ class _BaseModuleProxy:
         """Store an inline module's source under the page directory and return its proxy URL."""
         fake_url = urljoin(self._page_url, f"__phantom_inline_{node_id}.js")
         inline_path = urlsplit(fake_url).path
-        self._inline_modules[inline_path] = source
+        self._inline_modules[inline_path] = self.rewrite_module_source(source)
         return f"{self._base_url}{inline_path}"
 
 
@@ -243,7 +315,7 @@ class ModuleProxyServer(_BaseModuleProxy):
             )
             return
 
-        self._send_text(handler, status=200, body=response.text)
+        self._send_text(handler, status=200, body=self.rewrite_module_source(response.text))
 
     def close(self) -> None:
         """Stop the local HTTP server and release its listening socket."""
@@ -448,7 +520,7 @@ class AsyncModuleProxyServer(_BaseModuleProxy):
             )
             return
 
-        await self._send_text(writer, 200, response.text)
+        await self._send_text(writer, 200, self.rewrite_module_source(response.text))
 
     async def close(self) -> None:
         """Stop the local asyncio server and wait for its listening socket to close."""

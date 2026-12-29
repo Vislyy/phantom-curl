@@ -454,6 +454,8 @@ class AsyncPage:
         """Discover and execute any unexecuted inline, external, or module scripts."""
         scripts = prefetched_scripts
         while True:
+            if self._context_instance is None or not self._context_instance.is_alive:
+                return
             if scripts is None:
                 if self._dom_builder_instance is None or not await self._dom_builder_instance.has_document():
                     return
@@ -470,8 +472,14 @@ class AsyncPage:
 
             for script in new_scripts:
                 self._executed_scripts_ids.add(script["node_id"])
+                if script["code_type"] == "importmap":
+                    if script["script_type"] == "inline" and self._module_proxy is not None:
+                        self._module_proxy.register_import_map(script["content"])
+                    continue
                 if script["code_type"] != "module" and script["code_type"] not in self._CLASSIC_SCRIPT_TYPES:
                     continue
+                if self._context_instance is None or not self._context_instance.is_alive:
+                    break
                 await self._execute_script(script, self.url or "")
 
     async def _execute_module_script(self, entry: dict[str, str]) -> None:
@@ -501,7 +509,7 @@ class AsyncPage:
                 except Exception as e:
                     logger.warning("Module script execution failed on %s: %s", url, e)
                     self.script_errors.append(e)
-                    if entry["script_type"] == "external":
+                    if entry["script_type"] == "external" and context.is_alive:
                         await context.call("element.dispatchEvent", entry["node_id"], "error", False, False)
                         await self._drain_runtime()
 
@@ -538,8 +546,9 @@ class AsyncPage:
                         script_error,
                     )
                     self.script_errors.append(script_error)
-                    await context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
-                    await self._drain_runtime()
+                    if context.is_alive:
+                        await context.call("element.dispatchEvent", entry["node_id"], "load", False, False)
+                        await self._drain_runtime()
                 except Exception as e:
                     logger.warning(
                         "External script fetch/execution failed on %s (from %s): %s",
@@ -548,17 +557,23 @@ class AsyncPage:
                         e,
                     )
                     self.script_errors.append(e)
-                    await context.call("element.dispatchEvent", entry["node_id"], "error", False, False)
-                    await self._drain_runtime()
+                    if context.is_alive:
+                        await context.call("element.dispatchEvent", entry["node_id"], "error", False, False)
+                        await self._drain_runtime()
         finally:
-            await context.call("dom.setCurrentScript", None, False)
+            if context.is_alive:
+                await context.call("dom.setCurrentScript", None, False)
 
     async def _finish_document_loading(self) -> None:
         """Dispatch ``DOMContentLoaded`` and ``window.load`` after initial scripts."""
+        if self._context_instance is None or not self._context_instance.is_alive:
+            return
         context = await self._get_context()
         await context.call("lifecycle.fireDomContentLoaded")
         await self._drain_runtime()
         await self._execute_pending_scripts()
+        if self._context_instance is None or not self._context_instance.is_alive:
+            return
         await context.call("lifecycle.fireWindowLoad")
         await self._drain_runtime()
         await self._execute_pending_scripts()

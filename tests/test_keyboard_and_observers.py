@@ -252,3 +252,53 @@ def test_intersection_observer_delivers_viewport_entries_and_honors_unobserve_di
         assert page.evaluate("window.__disconnectedFired") is False
         assert page.evaluate("window.__takenCount") == 1
         assert page.evaluate("window.__takenSecondCount") == 0
+
+
+def test_nextjs_performance_measure_clarity_element_from_point_and_idle_callback(http_server: str) -> None:
+    with PhantomClient() as client:
+        page = client.new_page()
+        page.goto(f"{http_server}/page/")
+        result = page.evaluate(
+            """
+            (() => {
+                performance.mark('hydration-end');
+                const m1 = performance.measure('Next.js-before-hydration', 'navigationStart', 'hydration-end');
+                const m2 = performance.measure('Next.js-opt', { start: 'navigationStart', end: 'hydration-end' });
+                const pt = document.elementFromPoint(10, 20);
+                const pts = document.elementsFromPoint(10, 20);
+                window.__idleRan = false;
+                requestIdleCallback((deadline) => {
+                    window.__idleRan = deadline.didTimeout === false && deadline.timeRemaining() > 0;
+                });
+                return {
+                    m1Name: m1?.name ?? null,
+                    m2Name: m2?.name ?? null,
+                    ptIsNull: pt === null,
+                    ptsLen: Array.isArray(pts) ? pts.length : -1,
+                };
+            })()
+            """
+        )
+        assert result == {"m1Name": "Next.js-before-hydration", "m2Name": "Next.js-opt", "ptIsNull": True, "ptsLen": 0}
+        assert page.evaluate("window.__idleRan") is True
+
+
+def test_importmap_resolves_bare_and_prefix_specifiers_in_sync_page(http_server: str) -> None:
+    with PhantomClient() as client:
+        page = client.new_page()
+        page.goto(f"{http_server}/importmap-page/")
+        assert page.body is not None
+        assert page.body.get_attribute("importmap-answer") == "42:42"
+        assert page.script_errors == []
+
+
+@pytest.mark.asyncio
+async def test_importmap_resolves_bare_and_prefix_specifiers_in_async_page(http_server: str) -> None:
+    async with AsyncPhantomClient() as client:
+        async with client.new_page() as page:
+            await page.goto(f"{http_server}/importmap-page/")
+            body = await page.body()
+            assert body is not None
+            assert await body.get_attribute("importmap-answer") == "42:42"
+            assert page.script_errors == []
+
