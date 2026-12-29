@@ -12,7 +12,9 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Any, Mapping, Optional, Union
+import weakref
 
+from phantom_curl.async_page import AsyncPage
 from phantom_curl.models import (
     OriginPolicy,
     ProxyConfig,
@@ -63,9 +65,13 @@ class AsyncPhantomClient:
             stealth_config=self.stealth_config,
             retry_config=self.retry_config,
         )
+        self._pages: weakref.WeakSet[AsyncPage] = weakref.WeakSet()
 
     async def close(self) -> None:
-        """Close the underlying asynchronous network session and release resources."""
+        """Close all active async pages and the underlying asynchronous network session."""
+        for page in list(self._pages):
+            await page.close()
+        self._pages.clear()
         await self._session.close()
 
     async def __aenter__(self) -> AsyncPhantomClient:
@@ -349,3 +355,9 @@ class AsyncPhantomClient:
     def import_storage_state(self, state: StorageState, *, clear_existing: bool = True) -> None:
         """Restore cookies and local storage from a previously exported snapshot."""
         self._session.import_storage_state(state, clear_existing=clear_existing)
+
+    def new_page(self) -> AsyncPage:
+        """Create a new :class:`AsyncPage` sharing this client's session and cookies."""
+        page = AsyncPage(session=self._session, origin_policy=self.origin_policy)
+        self._pages.add(page)
+        return page

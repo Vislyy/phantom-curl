@@ -7,12 +7,13 @@ from urllib.parse import urljoin, urlsplit
 
 from phantom_curl.exceptions import InterceptorError
 from phantom_curl.models import OriginPolicy, Response
+from phantom_curl.network.async_session import AsyncNetworkSession
 from phantom_curl.network.session import NetworkSession
 from phantom_curl.utils.request_builder import build_request_options
 
 
-class FetchInterceptor:
-    """Perform the supported subset of JavaScript ``fetch`` and XHR requests."""
+class _BaseFetchInterceptor:
+    """Shared request validation, origin enforcement, and RFC 9110 redirect logic."""
 
     _SUPPORTED_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"})
     _SUPPORTED_REDIRECT_MODES = frozenset({"follow", "manual", "error"})
@@ -31,76 +32,9 @@ class FetchInterceptor:
         "cookie",
     })
 
-    def __init__(self, session: NetworkSession, page_url: str, origin_policy: OriginPolicy) -> None:
-        """Bind a fetch interceptor to one page's session, URL, and origin policy."""
-        self._session = session
+    def __init__(self, page_url: str, origin_policy: OriginPolicy) -> None:
         self._page_url = page_url
         self._origin_policy = origin_policy
-
-    def handle(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """Perform one supported fetch/XHR request (handling redirects per hop)."""
-        try:
-            request_options, redirect_mode = self._parse_request(request)
-            current_url = self._resolve_url(request_options["url"])
-            current_method: str = request_options["method"]
-            current_headers: dict[str, str] = dict(request_options["headers"])
-            current_body: Optional[str] = request_options["data"]
-
-            redirected = False
-            redirect_count = 0
-
-            while True:
-                response = self._session.request(
-                    build_request_options(
-                        method=current_method,
-                        url=current_url,
-                        headers=current_headers,
-                        data=current_body,
-                        allow_redirects=False,
-                    )
-                )
-
-                location = self._get_redirect_location(response)
-                if location is None or redirect_mode == "manual":
-                    break
-
-                if redirect_mode == "error":
-                    raise InterceptorError(
-                        f"Redirect encountered for {current_url!r} while fetch redirect mode is 'error'"
-                    )
-
-                redirect_count += 1
-                if redirect_count > self._MAX_REDIRECTS:
-                    raise InterceptorError(
-                        f"Exceeded maximum fetch redirect count ({self._MAX_REDIRECTS}) from {self._page_url!r}"
-                    )
-
-                next_url = self._resolve_url(location, base_url=current_url)
-                current_method, current_body, current_headers = self._apply_redirect_transition(
-                    status_code=response.status_code,
-                    method=current_method,
-                    body=current_body,
-                    headers=current_headers,
-                    previous_url=current_url,
-                    next_url=next_url,
-                )
-                current_url = next_url
-                redirected = True
-        except InterceptorError as error:
-            return {"error": str(error)}
-
-        return {
-            "status": response.status_code,
-            "ok": response.ok,
-            "url": response.url,
-            "redirected": redirected,
-            "headers": {
-                name: value
-                for name, value in response.headers.items()
-                if name.lower() != "set-cookie"
-            },
-            "text": response.text,
-        }
 
     def _parse_request(self, request: Mapping[str, Any]) -> tuple[dict[str, Any], str]:
         """Validate queued JS request data and return normalized options and redirect mode."""
@@ -192,6 +126,22 @@ class FetchInterceptor:
         return url
 
     @staticmethod
+    def _format_response(response: Response, *, redirected: bool) -> dict[str, Any]:
+        """Convert a ``Response`` into the bridge payload returned to JS."""
+        return {
+            "status": response.status_code,
+            "ok": response.ok,
+            "url": response.url,
+            "redirected": redirected,
+            "headers": {
+                name: value
+                for name, value in response.headers.items()
+                if name.lower() != "set-cookie"
+            },
+            "text": response.text,
+        }
+
+    @staticmethod
     def _origin(url: str) -> str:
         """Normalize an HTTP(S) URL to ``scheme://host[:port]`` or raise ``InterceptorError``."""
         parsed = urlsplit(url)
@@ -210,3 +160,129 @@ class FetchInterceptor:
         if port in {None, default_port}:
             return f"{scheme}://{host}"
         return f"{scheme}://{host}:{port}"
+
+
+class FetchInterceptor(_BaseFetchInterceptor):
+    """Perform the supported subset of JavaScript ``fetch`` and XHR requests synchronously."""
+
+    def __init__(self, session: NetworkSession, page_url: str, origin_policy: OriginPolicy) -> None:
+        """Bind a fetch interceptor to one page's session, URL, and origin policy."""
+        super().__init__(page_url=page_url, origin_policy=origin_policy)
+        self._session = session
+
+    def handle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Perform one supported fetch/XHR request (handling redirects per hop)."""
+        try:
+            request_options, redirect_mode = self._parse_request(request)
+            current_url = self._resolve_url(request_options["url"])
+            current_method: str = request_options["method"]
+            current_headers: dict[str, str] = dict(request_options["headers"])
+            current_body: Optional[str] = request_options["data"]
+
+            redirected = False
+            redirect_count = 0
+
+            while True:
+                response = self._session.request(
+                    build_request_options(
+                        method=current_method,
+                        url=current_url,
+                        headers=current_headers,
+                        data=current_body,
+                        allow_redirects=False,
+                    )
+                )
+
+                location = self._get_redirect_location(response)
+                if location is None or redirect_mode == "manual":
+                    break
+
+                if redirect_mode == "error":
+                    raise InterceptorError(
+                        f"Redirect encountered for {current_url!r} while fetch redirect mode is 'error'"
+                    )
+
+                redirect_count += 1
+                if redirect_count > self._MAX_REDIRECTS:
+                    raise InterceptorError(
+                        f"Exceeded maximum fetch redirect count ({self._MAX_REDIRECTS}) from {self._page_url!r}"
+                    )
+
+                next_url = self._resolve_url(location, base_url=current_url)
+                current_method, current_body, current_headers = self._apply_redirect_transition(
+                    status_code=response.status_code,
+                    method=current_method,
+                    body=current_body,
+                    headers=current_headers,
+                    previous_url=current_url,
+                    next_url=next_url,
+                )
+                current_url = next_url
+                redirected = True
+        except InterceptorError as error:
+            return {"error": str(error)}
+
+        return self._format_response(response, redirected=redirected)
+
+
+class AsyncFetchInterceptor(_BaseFetchInterceptor):
+    """Perform the supported subset of JavaScript ``fetch`` and XHR requests asynchronously."""
+
+    def __init__(self, session: AsyncNetworkSession, page_url: str, origin_policy: OriginPolicy) -> None:
+        """Bind an async fetch interceptor to one page's session, URL, and origin policy."""
+        super().__init__(page_url=page_url, origin_policy=origin_policy)
+        self._session = session
+
+    async def handle(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Perform one supported fetch/XHR request asynchronously (handling redirects per hop)."""
+        try:
+            request_options, redirect_mode = self._parse_request(request)
+            current_url = self._resolve_url(request_options["url"])
+            current_method: str = request_options["method"]
+            current_headers: dict[str, str] = dict(request_options["headers"])
+            current_body: Optional[str] = request_options["data"]
+
+            redirected = False
+            redirect_count = 0
+
+            while True:
+                response = await self._session.request(
+                    build_request_options(
+                        method=current_method,
+                        url=current_url,
+                        headers=current_headers,
+                        data=current_body,
+                        allow_redirects=False,
+                    )
+                )
+
+                location = self._get_redirect_location(response)
+                if location is None or redirect_mode == "manual":
+                    break
+
+                if redirect_mode == "error":
+                    raise InterceptorError(
+                        f"Redirect encountered for {current_url!r} while fetch redirect mode is 'error'"
+                    )
+
+                redirect_count += 1
+                if redirect_count > self._MAX_REDIRECTS:
+                    raise InterceptorError(
+                        f"Exceeded maximum fetch redirect count ({self._MAX_REDIRECTS}) from {self._page_url!r}"
+                    )
+
+                next_url = self._resolve_url(location, base_url=current_url)
+                current_method, current_body, current_headers = self._apply_redirect_transition(
+                    status_code=response.status_code,
+                    method=current_method,
+                    body=current_body,
+                    headers=current_headers,
+                    previous_url=current_url,
+                    next_url=next_url,
+                )
+                current_url = next_url
+                redirected = True
+        except InterceptorError as error:
+            return {"error": str(error)}
+
+        return self._format_response(response, redirected=redirected)
