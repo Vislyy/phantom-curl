@@ -12,12 +12,30 @@ license = {file = "LICENSE"}
 authors = [
     { name = "Vislyy", email = "visslyxd@gmail.com" }
 ]
-keywords = ["scraping", "curl-cffi", "tls-impersonation", "dom"]
+keywords = [
+    "scraping",
+    "curl-cffi",
+    "tls-impersonation",
+    "dom",
+    "asyncio",
+    "deno",
+    "javascript",
+    "headless",
+    "http-client",
+]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Software Development :: Libraries :: Python Modules",
 ]
 
 dependencies = [
@@ -25,6 +43,12 @@ dependencies = [
     "deno>=2.0.0",
     "language-tags>=1.2.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Vislyy/phantom-curl"
+Repository = "https://github.com/Vislyy/phantom-curl"
+Issues = "https://github.com/Vislyy/phantom-curl/issues"
+Changelog = "https://github.com/Vislyy/phantom-curl/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 captcha = ["2captcha-python>=1.2.0"]

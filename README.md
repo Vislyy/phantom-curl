@@ -94,7 +94,13 @@ asyncio.run(main())
 
 ## 📦 Installation
 
-PhantomCurl has not been published to PyPI yet. Install the current version from the repository (the `deno` PyPI package bundles the Deno binary automatically):
+Install from PyPI (the `deno` PyPI package bundles the Deno binary automatically):
+
+```bash
+pip install phantom-curl
+```
+
+Or install the latest development version directly from GitHub:
 
 ```bash
 pip install "git+https://github.com/Vislyy/phantom-curl.git"
@@ -107,16 +113,16 @@ PhantomCurl currently consists of three implemented layers, each available in bo
 2. **Environment Layer:** `DenoContext` / `AsyncDenoContext` running a sandboxed **Deno** subprocess + **Linkedom** DOM paired with modular TypeScript bridges (`phantom_curl/engine/deno_runtime/`) accessed over newline-delimited JSON-RPC (`eval`, `initDOM`, `call`, `reset`).
 3. **Page & Bridge Layer:** `Page`/`Element` and `AsyncPage`/`AsyncElement` orchestrating HTML loading, classic scripts, native V8 ES modules (`ModuleProxyServer` / `AsyncModuleProxyServer`), `fetch()`/`XHR`, cookies, storage, timers, and snapshots through the shared network session.
 
-Read more in the [architecture documentation](docs/architecture.md).
+Read more in the [architecture documentation](https://github.com/Vislyy/phantom-curl/blob/main/docs/architecture.md).
 
 ## Learning path
 
-Want to contribute features yourself? Start with the [learning path](docs/learning-path.md): it gives scoped exercises, research topics, and testable completion criteria without handing you the implementation.
+Want to contribute features yourself? Start with the [learning path](https://github.com/Vislyy/phantom-curl/blob/main/docs/learning-path.md): it gives scoped exercises, research topics, and testable completion criteria without handing you the implementation.
 
 ## 🤝 Contributing
 
-We are open to suggestions! Read [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+We are open to suggestions! Read [CONTRIBUTING.md](https://github.com/Vislyy/phantom-curl/blob/main/CONTRIBUTING.md) to get started.
 
 ## 📜 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License - see the [LICENSE](https://github.com/Vislyy/phantom-curl/blob/main/LICENSE) file for details.
