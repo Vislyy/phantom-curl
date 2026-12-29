@@ -25,9 +25,9 @@ No Selenium, Playwright, or full browser binary. It can parse a page, run classi
 - 📮 **Page XHR:** asynchronous `XMLHttpRequest` supports textual requests and responses, headers, redirects (`responseURL`), ready-state callbacks, load/error/abort handlers, and the same cross-origin policy as `fetch()`.
 - 💾 **Origin-scoped local storage:** `localStorage` persists across new pages for the same origin and is included in `StorageState` exports.
 - 🗃️ **Page-scoped session storage:** `sessionStorage` persists across navigations of one `Page`, but is isolated from other pages and exports.
-- 🔗 **Native & Baseline Web APIs:** `URL`, `URLSearchParams`, `Headers`, `FormData`, `AbortController`, `AbortSignal`, `performance`, `requestAnimationFrame`/`cancelAnimationFrame`, `matchMedia`, `getComputedStyle`, `IntersectionObserver`, `ResizeObserver`, `CSS.escape`, `DOMParser`, `XMLSerializer`, `MutationObserver`, and baseline `Image` / `screen` / `navigator` / scroll globals.
+- 🔗 **Native & Baseline Web APIs:** `URL`, `URLSearchParams`, `Headers`, `FormData`, `AbortController`, `AbortSignal`, `performance` (with Navigation Timing `performance.measure()` support), `requestAnimationFrame`/`cancelAnimationFrame`, `requestIdleCallback`/`cancelIdleCallback`, `matchMedia`, `getComputedStyle`, `IntersectionObserver` (async viewport notifications), `ResizeObserver`, `KeyboardEvent`, `CSS.escape`, `DOMParser`, `XMLSerializer`, `MutationObserver`, `document.elementFromPoint()`, and baseline `Image` / `screen` / `navigator` / scroll globals.
 - 🧭 **SPA History API:** `history.pushState()`, `replaceState()`, `back()`, `forward()`, and `go()` update same-origin client-side routes without fetching a new document.
-- 🖱️ **DOM events & forms:** Python can click, type, and dispatch custom events; registered JavaScript handlers run in the page context, and submit buttons submit both `GET` and `POST` (`urlencoded`, `multipart/form-data`, `text/plain`) forms.
+- 🖱️ **DOM events, keyboard & forms:** Python can `click()`, `type()`, `press()` (e.g. `Enter`, `Escape`, `Control+A`), and `dispatch_event()`; registered JavaScript handlers run in the page context, and both submit buttons and `Enter` in inputs submit `GET` and `POST` (`urlencoded`, `multipart/form-data`, `text/plain`) forms.
 - ⏳ **Page tasks & waiting:** Promise microtasks and deterministic timers are drained by the page runtime; `page.wait_for_selector()` and `page.wait_for_function()` advance the event loop timer-by-timer without waiting for later unrelated timers, while `page.console_messages` captures page `console.*` output.
 - 📄 **Document lifecycle:** page scripts can use `document.readyState`, `DOMContentLoaded`, and `window.load`.
 - 🔁 **Retry policy:** retry transient network failures and selected HTTP status codes with exponential backoff.
@@ -113,7 +113,11 @@ PhantomCurl currently consists of three implemented layers, each available in bo
 2. **Environment Layer:** `DenoContext` / `AsyncDenoContext` running a sandboxed **Deno** subprocess + **Linkedom** DOM paired with modular TypeScript bridges (`phantom_curl/engine/deno_runtime/`) accessed over newline-delimited JSON-RPC (`eval`, `initDOM`, `call`, `reset`).
 3. **Page & Bridge Layer:** `Page`/`Element` and `AsyncPage`/`AsyncElement` orchestrating HTML loading, classic scripts, native V8 ES modules (`ModuleProxyServer` / `AsyncModuleProxyServer`), `fetch()`/`XHR`, cookies, storage, timers, and snapshots through the shared network session.
 
-Read more in the [architecture documentation](https://github.com/Vislyy/phantom-curl/blob/main/docs/architecture.md).
+## 📚 Documentation
+
+- [API Reference](https://github.com/Vislyy/phantom-curl/blob/main/docs/api-reference.md) — full sync & async API, configuration models, `press()`, and exceptions.
+- [Async Usage Guide](https://github.com/Vislyy/phantom-curl/blob/main/docs/async-guide.md) — parallel requests, `asyncio.Semaphore` tab pools, warm page reuse, and `StorageState`.
+- [Architecture](https://github.com/Vislyy/phantom-curl/blob/main/docs/architecture.md) — Deno V8 sandbox, IPC, ES-module proxy, and Sans-I/O internals.
 
 ## Learning path
 
