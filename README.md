@@ -16,6 +16,7 @@ No Selenium, Playwright, or full browser binary. It can parse a page, run classi
 ## ✨ Key Features
 
 - 🚀 **TLS impersonation:** `curl_cffi` browser profiles such as Chrome and Safari.
+- ⚡ **Sync & `asyncio` APIs:** use `PhantomClient`/`Page`/`Element` for synchronous scripts or `AsyncPhantomClient`/`AsyncPage`/`AsyncElement` with `asyncio.gather()` for concurrent HTTP requests and parallel Deno-backed tabs on a single event loop.
 - 🧠 **Sandboxed Deno (V8) JavaScript runtime:** runs classic scripts and **native V8 ES modules** in an isolated subprocess with zero filesystem/network/env permissions (`--no-prompt`, `globalThis.Deno` hidden) and typed JSON-RPC between Python and TypeScript bridges.
 - 📦 **Native ES modules via local proxy:** `<script type="module">` scripts execute natively in V8 (supporting live bindings, cycles, re-exports, async generators, `top-level await`, and dynamic `import()`) while all actual module HTTP fetches are routed through Python's `curl_cffi` session and `OriginPolicy` via `--allow-import=127.0.0.1:<port>` (without granting `--allow-net`).
 - 🏗️ **DOM interaction:** Linkedom supports selectors, attributes, clicks, text input, `document.write()`, and live DOM changes.
@@ -72,6 +73,25 @@ with PhantomClient(
     state_json = client.export_storage_state().to_json()
 ```
 
+### Async Quick Start (`asyncio`)
+
+```python
+import asyncio
+from phantom_curl import AsyncPhantomClient, StealthConfig
+
+async def main() -> None:
+    async with AsyncPhantomClient(StealthConfig(impersonate="chrome")) as client:
+        # Run multiple JS-enabled tabs concurrently on a single event loop.
+        page1, page2 = client.new_page(), client.new_page()
+        await asyncio.gather(
+            page1.goto("https://example.com"),
+            page2.goto("https://httpbin.org/html"),
+        )
+        print(await page1.title(), await page2.title())
+
+asyncio.run(main())
+```
+
 ## 📦 Installation
 
 PhantomCurl has not been published to PyPI yet. Install the current version from the repository (the `deno` PyPI package bundles the Deno binary automatically):
@@ -82,10 +102,10 @@ pip install "git+https://github.com/Vislyy/phantom-curl.git"
 
 ## 🏗️ Architecture
 
-PhantomCurl currently consists of three implemented layers:
-1. **Network Layer:** A wrapper over `curl_cffi` to execute requests with the required TLS fingerprint and shared cookie/storage state.
-2. **Environment Layer:** A sandboxed **Deno** subprocess + **Linkedom** DOM paired with modular TypeScript bridges (`phantom_curl/engine/deno_runtime/`) accessed over newline-delimited JSON-RPC (`eval`, `initDOM`, `call`).
-3. **Page & Bridge Layer:** Orchestrates HTML loading, classic scripts, native V8 ES modules (via `ModuleProxyServer`), `fetch()`/`XHR`, cookies, storage, timers, and DOM `Element` proxies through the shared network session.
+PhantomCurl currently consists of three implemented layers, each available in both synchronous and native `asyncio` variants sharing Sans-I/O protocol helpers:
+1. **Network Layer:** `NetworkSession` / `AsyncNetworkSession` over `curl_cffi` to execute requests with the required TLS fingerprint and shared cookie/storage state.
+2. **Environment Layer:** `DenoContext` / `AsyncDenoContext` running a sandboxed **Deno** subprocess + **Linkedom** DOM paired with modular TypeScript bridges (`phantom_curl/engine/deno_runtime/`) accessed over newline-delimited JSON-RPC (`eval`, `initDOM`, `call`, `reset`).
+3. **Page & Bridge Layer:** `Page`/`Element` and `AsyncPage`/`AsyncElement` orchestrating HTML loading, classic scripts, native V8 ES modules (`ModuleProxyServer` / `AsyncModuleProxyServer`), `fetch()`/`XHR`, cookies, storage, timers, and snapshots through the shared network session.
 
 Read more in the [architecture documentation](docs/architecture.md).
 
