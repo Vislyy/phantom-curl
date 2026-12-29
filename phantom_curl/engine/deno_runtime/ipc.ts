@@ -30,6 +30,7 @@ import {
   getElementInnerHtml,
   getElementOuterHtml,
   getElementText,
+  pressElement,
   typeElement,
 } from "./elements.ts";
 import {
@@ -146,6 +147,7 @@ const rpcHandlers: Record<string, RpcHandler> = {
   "element.getAttribute": (handleId, name) => getElementAttribute(String(handleId), String(name)),
   "element.click": (handleId) => clickElement(String(handleId)),
   "element.type": (handleId, text) => typeElement(String(handleId), String(text)),
+  "element.press": (handleId, key) => pressElement(String(handleId), String(key)),
   "element.dispatchEvent": (handleId, eventType, bubbles = true, cancelable = true) =>
     dispatchElementEvent(String(handleId), String(eventType), Boolean(bubbles), Boolean(cancelable)),
 

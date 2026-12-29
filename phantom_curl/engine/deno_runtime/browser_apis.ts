@@ -383,12 +383,173 @@ function createComputedStyle(element: unknown): Record<string, unknown> {
   });
 }
 
+interface KeyboardEventInitLike extends EventInit {
+  key?: string;
+  code?: string;
+  location?: number;
+  repeat?: boolean;
+  isComposing?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  metaKey?: boolean;
+  keyCode?: number;
+  which?: number;
+  charCode?: number;
+}
+
+function createKeyboardEventClass(
+  BaseEvent: new (type: string, init?: EventInit) => Event,
+): new (type: string, init?: KeyboardEventInitLike) => Event {
+  return class PhantomKeyboardEvent extends BaseEvent {
+    readonly key: string;
+    readonly code: string;
+    readonly location: number;
+    readonly repeat: boolean;
+    readonly isComposing: boolean;
+    readonly ctrlKey: boolean;
+    readonly shiftKey: boolean;
+    readonly altKey: boolean;
+    readonly metaKey: boolean;
+    readonly keyCode: number;
+    readonly which: number;
+    readonly charCode: number;
+
+    constructor(type: string, init: KeyboardEventInitLike = {}) {
+      super(type, {
+        bubbles: Boolean(init.bubbles),
+        cancelable: Boolean(init.cancelable),
+        composed: Boolean(init.composed),
+      });
+      this.key = init.key !== undefined ? String(init.key) : "";
+      this.code = init.code !== undefined ? String(init.code) : "";
+      this.location = typeof init.location === "number" ? init.location : 0;
+      this.repeat = Boolean(init.repeat);
+      this.isComposing = Boolean(init.isComposing);
+      this.ctrlKey = Boolean(init.ctrlKey);
+      this.shiftKey = Boolean(init.shiftKey);
+      this.altKey = Boolean(init.altKey);
+      this.metaKey = Boolean(init.metaKey);
+      this.keyCode = typeof init.keyCode === "number" ? init.keyCode : 0;
+      this.which = typeof init.which === "number" ? init.which : this.keyCode;
+      this.charCode = typeof init.charCode === "number" ? init.charCode : 0;
+    }
+
+    getModifierState(modifier: string): boolean {
+      switch (modifier) {
+        case "Control":
+          return this.ctrlKey;
+        case "Shift":
+          return this.shiftKey;
+        case "Alt":
+          return this.altKey;
+        case "Meta":
+          return this.metaKey;
+        default:
+          return false;
+      }
+    }
+  };
+}
+
+interface DOMRectSnapshot {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+  toJSON(): Record<string, number>;
+}
+
+interface IntersectionObserverEntryLike {
+  time: number;
+  rootBounds: DOMRectSnapshot;
+  boundingClientRect: DOMRectSnapshot;
+  intersectionRect: DOMRectSnapshot;
+  isIntersecting: boolean;
+  intersectionRatio: number;
+  target: unknown;
+}
+
+function makeRect(x: number, y: number, width: number, height: number): DOMRectSnapshot {
+  const rect = { x, y, width, height, top: y, left: x, bottom: y + height, right: x + width };
+  return {
+    ...rect,
+    toJSON() {
+      return { ...rect };
+    },
+  };
+}
+
+function isTargetHidden(target: unknown): boolean {
+  if (!target || typeof target !== "object") {
+    return true;
+  }
+  const el = target as ElementLike;
+  if (typeof el.hasAttribute === "function" && el.hasAttribute("hidden")) {
+    return true;
+  }
+  const display = el.style && typeof el.style.getPropertyValue === "function"
+    ? el.style.getPropertyValue("display")
+    : (el.style?.display as string | undefined);
+  return typeof display === "string" && display.trim().toLowerCase() === "none";
+}
+
+function buildIntersectionEntry(target: unknown): IntersectionObserverEntryLike {
+  const viewport = getViewportSize();
+  const rootBounds = makeRect(0, 0, viewport.width, viewport.height);
+  const hidden = isTargetHidden(target);
+
+  let boundingClientRect: DOMRectSnapshot;
+  if (hidden) {
+    boundingClientRect = makeRect(0, 0, 0, 0);
+  } else {
+    const candidate = target as { getBoundingClientRect?: () => Partial<DOMRectSnapshot> };
+    const measured = typeof candidate.getBoundingClientRect === "function"
+      ? candidate.getBoundingClientRect()
+      : null;
+    if (
+      measured &&
+      typeof measured.width === "number" &&
+      typeof measured.height === "number" &&
+      (measured.width > 0 || measured.height > 0)
+    ) {
+      boundingClientRect = makeRect(
+        measured.x ?? measured.left ?? 0,
+        measured.y ?? measured.top ?? 0,
+        measured.width,
+        measured.height,
+      );
+    } else {
+      boundingClientRect = makeRect(0, 0, 100, 100);
+    }
+  }
+
+  const isIntersecting = !hidden;
+  const intersectionRect = isIntersecting ? boundingClientRect : makeRect(0, 0, 0, 0);
+
+  return {
+    time: typeof performance !== "undefined" ? performance.now() : Date.now(),
+    rootBounds,
+    boundingClientRect,
+    intersectionRect,
+    isIntersecting,
+    intersectionRatio: isIntersecting ? 1 : 0,
+    target,
+  };
+}
+
 class PhantomIntersectionObserver {
   readonly root: unknown;
   readonly rootMargin: string;
   readonly thresholds: readonly number[];
-  private readonly _callback: unknown;
+  private readonly _callback: (entries: IntersectionObserverEntryLike[], observer: PhantomIntersectionObserver) => void;
   private readonly _targets = new Set<unknown>();
+  private readonly _pendingEntries = new Map<unknown, IntersectionObserverEntryLike>();
+  private _flushTimerId: number | null = null;
 
   constructor(
     callback: unknown,
@@ -397,29 +558,67 @@ class PhantomIntersectionObserver {
     if (typeof callback !== "function") {
       throw new TypeError("IntersectionObserver callback must be a function");
     }
-    this._callback = callback;
+    this._callback = callback as (
+      entries: IntersectionObserverEntryLike[],
+      observer: PhantomIntersectionObserver,
+    ) => void;
     this.root = options?.root ?? null;
     this.rootMargin = options?.rootMargin ?? "0px 0px 0px 0px";
     const threshold = options?.threshold ?? 0;
     this.thresholds = Object.freeze(Array.isArray(threshold) ? [...threshold] : [threshold]);
   }
 
-  observe(target: unknown): void {
-    if (target) {
-      this._targets.add(target);
+  private _scheduleFlush(): void {
+    if (this._flushTimerId !== null) {
+      return;
     }
+    const g = globalThis as Record<string, unknown>;
+    const setTimeoutFn = g.setTimeout as ((fn: () => void, ms: number) => number) | undefined;
+    const flush = (): void => {
+      this._flushTimerId = null;
+      const entries = this.takeRecords().filter((entry) => this._targets.has(entry.target));
+      if (entries.length > 0) {
+        this._callback(entries, this);
+      }
+    };
+    if (typeof setTimeoutFn === "function") {
+      this._flushTimerId = setTimeoutFn(flush, 0);
+    } else {
+      queueMicrotask(flush);
+    }
+  }
+
+  observe(target: unknown): void {
+    if (!target || typeof target !== "object") {
+      return;
+    }
+    this._targets.add(target);
+    this._pendingEntries.set(target, buildIntersectionEntry(target));
+    this._scheduleFlush();
   }
 
   unobserve(target: unknown): void {
     this._targets.delete(target);
+    this._pendingEntries.delete(target);
   }
 
   disconnect(): void {
     this._targets.clear();
+    this._pendingEntries.clear();
+    if (this._flushTimerId !== null) {
+      const g = globalThis as Record<string, unknown>;
+      const clearTimeoutFn = g.clearTimeout as ((id: number) => void) | undefined;
+      if (typeof clearTimeoutFn === "function") {
+        clearTimeoutFn(this._flushTimerId);
+      }
+      this._flushTimerId = null;
+    }
   }
 
-  takeRecords(): unknown[] {
-    return [];
+  takeRecords(): IntersectionObserverEntryLike[] {
+    const records = Array.from(this._pendingEntries.values());
+    this._pendingEntries.clear();
+    return records;
   }
 }
 
@@ -719,6 +918,9 @@ export function installBrowserApis(): void {
   g.getComputedStyle = createComputedStyle;
   g.IntersectionObserver = PhantomIntersectionObserver;
   g.ResizeObserver = PhantomResizeObserver;
+  if (typeof g.KeyboardEvent !== "function" && typeof g.Event === "function") {
+    g.KeyboardEvent = createKeyboardEventClass(g.Event as new (type: string, init?: EventInit) => Event);
+  }
   g.MediaStream = PhantomMediaStream;
   g.Audio = PhantomAudio;
   g.XMLSerializer = PhantomXMLSerializer;
@@ -929,5 +1131,17 @@ export function installDomGlobals(rawWindow: Record<string, unknown>): void {
 
   if (typeof g.HTMLDialogElement !== "function" && typeof rawWindow.HTMLElement === "function") {
     g.HTMLDialogElement = rawWindow.HTMLElement;
+  }
+
+  if (typeof rawWindow.Event === "function") {
+    g.Event = rawWindow.Event;
+    if (typeof rawWindow.CustomEvent === "function") {
+      g.CustomEvent = rawWindow.CustomEvent;
+    }
+    const KeyboardEventCtor = createKeyboardEventClass(
+      rawWindow.Event as new (type: string, init?: EventInit) => Event,
+    );
+    g.KeyboardEvent = KeyboardEventCtor;
+    rawWindow.KeyboardEvent = KeyboardEventCtor;
   }
 }

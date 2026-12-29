@@ -153,6 +153,23 @@ class Element:
         self._page.run_event_loop()
 
     @_ensure_valid
+    def press(self, key: str) -> None:
+        """
+        Simulates pressing a keyboard key (or modifier shortcut such as
+        ``"Enter"``, ``"Escape"``, ``"Backspace"``, ``"ArrowDown"``, or
+        ``"Control+A"``) on this element.
+
+        Dispatches ``keydown``, optional ``keypress``, the browser default
+        action (e.g. submitting the enclosing form when pressing ``Enter``
+        inside an ``<input>``, or activating a ``<button>``/``<a href>``),
+        and ``keyup``, then drains immediate page tasks queued by listeners.
+        """
+        if not isinstance(key, str) or key == "":
+            raise ValueError("key must be a non-empty string")
+        self._context.call("element.press", self._handle_id, key)
+        self._page.run_event_loop()
+
+    @_ensure_valid
     def dispatch_event(
         self,
         event_type: str,

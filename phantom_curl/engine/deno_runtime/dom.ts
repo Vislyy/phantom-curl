@@ -100,6 +100,7 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "getComputedStyle",
   "IntersectionObserver",
   "ResizeObserver",
+  "KeyboardEvent",
   "MediaStream",
   "Audio",
   "HTMLDialogElement",
