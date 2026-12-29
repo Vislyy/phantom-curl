@@ -302,3 +302,108 @@ async def test_importmap_resolves_bare_and_prefix_specifiers_in_async_page(http_
             assert await body.get_attribute("importmap-answer") == "42:42"
             assert page.script_errors == []
 
+
+def test_fetch_request_url_arraybuffer_blob_and_formdata_from_form(http_server: str) -> None:
+    with PhantomClient() as client:
+        page = client.new_page()
+        page.goto(f"{http_server}/page/")
+        page.evaluate(
+            """
+            window.__out = null;
+            document.body.innerHTML = `
+                <form id="f">
+                    <input name="user" value="alice" />
+                    <input type="checkbox" name="opt" value="yes" checked />
+                    <input type="checkbox" name="off" value="no" />
+                </form>
+            `;
+            (async () => {
+                const req = new Request('/api/value');
+                const r1 = await fetch(req);
+                const cloned = r1.clone();
+                const ab = await r1.arrayBuffer();
+                const blob = await cloned.blob();
+
+                const r2 = await fetch(new URL('/api/value', location.href));
+                const j2 = await r2.json();
+
+                const fd = new FormData(document.getElementById('f'));
+                const r3 = await fetch(new Request('/api/redirect/target', { method: 'POST', body: 'raw=1' }));
+                const j3 = await r3.json();
+
+                const r4 = await fetch('/api/redirect/target', { method: 'POST', body: fd });
+                const j4 = await r4.json();
+
+                window.__out = {
+                    abLen: ab.byteLength,
+                    blobSize: blob.size,
+                    j2Val: j2.value,
+                    j3Body: j3.body,
+                    fdUser: fd.get('user'),
+                    fdOpt: fd.get('opt'),
+                    fdOff: fd.get('off'),
+                    hasAliceInPost: j4.body.includes('alice') && !j4.body.includes('off'),
+                };
+            })();
+            """
+        )
+        out = page.wait_for_function("window.__out", timeout=2.0)
+        assert out["abLen"] > 0
+        assert out["blobSize"] == out["abLen"]
+        assert out["j2Val"] == "from-api"
+        assert out["j3Body"] == "raw=1"
+        assert out["fdUser"] == "alice"
+        assert out["fdOpt"] == "yes"
+        assert out["fdOff"] is None
+        assert out["hasAliceInPost"] is True
+
+
+def test_inline_onclick_onsubmit_programmatic_form_submit_and_observed_attributes(http_server: str) -> None:
+    with PhantomClient() as client:
+        page = client.new_page()
+        page.goto(f"{http_server}/page/")
+        page.evaluate(
+            """
+            window.__inlineClicked = false;
+            document.body.innerHTML = `
+                <a id="cancel-link" href="/timer-page/" onclick="window.__inlineClicked = true; return false;">Stay</a>
+                <form id="cancel-form" action="/get" method="GET" onsubmit="window.__onsubmitRan = true; return false;">
+                    <input name="q" value="blocked" />
+                    <button id="cancel-btn" type="submit">Go</button>
+                </form>
+                <form id="prog-form" action="/get" method="GET">
+                    <input name="q" value="direct" />
+                </form>
+            `;
+            class MyWidget extends HTMLElement {}
+            MyWidget.observedAttributes = ['data-x'];
+            window.__obsAttrs = MyWidget.observedAttributes;
+            """
+        )
+        assert page.evaluate("window.__obsAttrs") == ["data-x"]
+
+        link = page.query_selector("#cancel-link")
+        assert link is not None
+        link.click()
+        assert page.evaluate("window.__inlineClicked") is True
+        assert page.url == f"{http_server}/page/"
+
+        btn = page.query_selector("#cancel-btn")
+        assert btn is not None
+        btn.click()
+        assert page.evaluate("window.__onsubmitRan") is True
+        assert page.url == f"{http_server}/page/"
+
+        # Programmatic form.submit() bypasses submit listeners and navigates directly.
+        page.evaluate("document.getElementById('prog-form').submit();")
+        assert page.url == f"{http_server}/get?q=direct"
+
+
+def test_defer_script_runs_after_inline_scripts(http_server: str) -> None:
+    with PhantomClient() as client:
+        page = client.new_page()
+        page.goto(f"{http_server}/defer-page/")
+        assert page.evaluate("window.__order") == ["inline", "deferred"]
+        assert page.script_errors == []
+
+

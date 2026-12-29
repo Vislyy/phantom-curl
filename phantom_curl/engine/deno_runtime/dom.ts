@@ -67,6 +67,7 @@ export interface ScriptEntry {
   code_type: string;
   src?: string;
   content?: string;
+  defer?: boolean;
   node_id: string;
 }
 
@@ -384,7 +385,12 @@ export function getDocumentScripts(): ScriptEntry[] {
 
     let entry: Omit<ScriptEntry, "node_id"> | null = null;
     if (rawSrc) {
-      entry = { script_type: "external", code_type: codeType, src: rawSrc };
+      entry = {
+        script_type: "external",
+        code_type: codeType,
+        src: rawSrc,
+        defer: script.hasAttribute("defer"),
+      };
     } else if (textContent.trim()) {
       entry = { script_type: "inline", code_type: codeType, content: textContent };
     }

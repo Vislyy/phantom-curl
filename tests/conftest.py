@@ -236,6 +236,22 @@ class _TestHandler(BaseHTTPRequestHandler):
             self._send(200, body, "text/html")
             return
 
+        if parsed.path == "/defer-page/":
+            body = b"""
+                <html><head>
+                    <script defer src="/defer-script.js"></script>
+                </head><body>
+                    <script>window.__order = ['inline'];</script>
+                </body></html>
+            """
+            self._send(200, body, "text/html")
+            return
+
+        if parsed.path == "/defer-script.js":
+            body = b"window.__order.push('deferred');"
+            self._send(200, body, "text/javascript")
+            return
+
         if parsed.path == "/missing-module-page/":
             body = b"""
                 <html><body>

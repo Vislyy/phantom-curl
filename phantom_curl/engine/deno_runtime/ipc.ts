@@ -30,6 +30,7 @@ import {
   getElementInnerHtml,
   getElementOuterHtml,
   getElementText,
+  installFormMethods,
   pressElement,
   typeElement,
 } from "./elements.ts";
@@ -84,6 +85,7 @@ function initPageBridges(options: PageInitOptions = {}): void {
   installNavigationBridge();
   installHistoryBridge();
   initializeFormControlDefaults();
+  installFormMethods();
   installDocumentLifecycle();
   installLocalStorage(options.localStorageEntries ?? []);
   installFetchBridge();

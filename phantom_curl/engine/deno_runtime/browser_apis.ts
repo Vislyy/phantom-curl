@@ -1227,6 +1227,21 @@ export function installDomGlobals(rawWindow: Record<string, unknown>): void {
     g.HTMLDialogElement = rawWindow.HTMLElement;
   }
 
+  // Linkedom defines static `HTMLElement.observedAttributes` as a getter-only
+  // property, which breaks custom-element libraries (e.g. GitHub) that assign
+  // `SubClass.observedAttributes = [...]`. Make it writable.
+  if (typeof rawWindow.HTMLElement === "function") {
+    const obsDesc = Object.getOwnPropertyDescriptor(rawWindow.HTMLElement, "observedAttributes");
+    if (obsDesc && obsDesc.get && !obsDesc.set && obsDesc.configurable !== false) {
+      Object.defineProperty(rawWindow.HTMLElement, "observedAttributes", {
+        value: [],
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+  }
+
   if (typeof rawWindow.Event === "function") {
     g.Event = rawWindow.Event;
     if (typeof rawWindow.CustomEvent === "function") {

@@ -487,8 +487,12 @@ class Page:
 
     def _drain_runtime(self, timeout: float = 0.0) -> list[dict[str, str]]:
         """Run microtasks, queued fetches and timers due within ``timeout`` seconds."""
+        if self._context_instance is None or not self._context_instance.is_alive:
+            return []
         deadline = time.monotonic() + timeout
         while True:
+            if self._context_instance is None or not self._context_instance.is_alive:
+                return []
             state = self._context.call("page.pollState")
             if state["localStorageOps"]:
                 self._apply_local_storage_operations(state["localStorageOps"])
@@ -553,7 +557,16 @@ class Page:
             if not new_scripts:
                 break
 
-            for script in new_scripts:
+            immediate_scripts = [
+                script for script in new_scripts
+                if not (script.get("defer") and script["script_type"] == "external" and script["code_type"] != "module")
+            ]
+            deferred_scripts = [
+                script for script in new_scripts
+                if script.get("defer") and script["script_type"] == "external" and script["code_type"] != "module"
+            ]
+
+            for script in (*immediate_scripts, *deferred_scripts):
                 self._executed_scripts_ids.add(script["node_id"])
                 if script["code_type"] == "importmap":
                     if script["script_type"] == "inline" and self._module_proxy is not None:

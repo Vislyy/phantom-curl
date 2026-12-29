@@ -202,6 +202,28 @@ export function dispatchElementEvent(
   return false;
 }
 
+function runInlineAttributeHandler(
+  target: DomElementLike,
+  attrName: string,
+  event: Event,
+): boolean {
+  const code = target.getAttribute(attrName);
+  if (!code || !code.trim()) {
+    return true;
+  }
+  try {
+    const fn = new Function("event", code);
+    const result = fn.call(target, event);
+    if (result === false) {
+      event.preventDefault();
+      return false;
+    }
+  } catch {
+    // Allow subsequent handlers/errors to surface normally without crashing dispatch.
+  }
+  return !event.defaultPrevented;
+}
+
 export function clickElement(handleId: string): void {
   const elem = getElement(handleId);
   if (!elem) {
@@ -216,6 +238,14 @@ export function clickElement(handleId: string): void {
 
   const event = new EventCtor("click", { bubbles: true, cancelable: true });
   const wasHandled = elem.dispatchEvent(event);
+
+  // Execute inline HTML `onclick="..."` attributes bubbling from target to ancestors.
+  let inlineTarget: DomElementLike | null = elem;
+  while (inlineTarget && inlineTarget.nodeType === 1) {
+    runInlineAttributeHandler(inlineTarget, "onclick", event);
+    inlineTarget = inlineTarget.parentElement;
+  }
+
   if (!wasHandled || event.defaultPrevented) {
     return;
   }
@@ -312,17 +342,24 @@ export function clickElement(handleId: string): void {
   submitForm(form, submitter);
 }
 
-function submitForm(form: DomElementLike, submitter: DomElementLike | null): void {
+function submitForm(
+  form: DomElementLike,
+  submitter: DomElementLike | null,
+  dispatchSubmitEvent = true,
+): void {
   const win = getWindowFor(form);
   const EventCtor = win.Event || globalThis.Event;
   if (!EventCtor) {
     return;
   }
 
-  const submitEvent = new EventCtor("submit", { bubbles: true, cancelable: true });
-  const wasSubmitted = form.dispatchEvent(submitEvent);
-  if (!wasSubmitted || submitEvent.defaultPrevented) {
-    return;
+  if (dispatchSubmitEvent) {
+    const submitEvent = new EventCtor("submit", { bubbles: true, cancelable: true });
+    const wasSubmitted = form.dispatchEvent(submitEvent);
+    runInlineAttributeHandler(form, "onsubmit", submitEvent);
+    if (!wasSubmitted || submitEvent.defaultPrevented) {
+      return;
+    }
   }
 
   const formTarget = submitter?.getAttribute("formtarget") || form.getAttribute("target");
@@ -677,4 +714,65 @@ export function typeElement(handleId: string, text: string): void {
   dispatchEventByName("input");
   dispatchEventByName("change");
   dispatchEventByName("blur");
+}
+
+const NativeFormData = globalThis.FormData;
+
+class PhantomFormData extends NativeFormData {
+  constructor(form?: unknown, submitter?: unknown) {
+    if (
+      form !== undefined &&
+      form !== null &&
+      typeof form === "object" &&
+      typeof (form as DomElementLike).querySelectorAll === "function" &&
+      String((form as DomElementLike).tagName || "").toLowerCase() === "form"
+    ) {
+      super();
+      const formEl = form as DomElementLike;
+      const submitterEl =
+        submitter !== undefined && submitter !== null && typeof submitter === "object"
+          ? (submitter as DomElementLike)
+          : null;
+      for (const [name, value] of collectFormEntries(formEl, submitterEl)) {
+        this.append(name, value);
+      }
+      return;
+    }
+    super(form as HTMLFormElement | undefined);
+  }
+}
+
+export function installFormMethods(): void {
+  const g = globalThis as Record<string, unknown>;
+  g.FormData = PhantomFormData;
+  const win = g.window as Record<string, unknown> | undefined;
+  if (win) {
+    win.FormData = PhantomFormData;
+  }
+
+  const prototypes = new Set<Record<string, unknown>>();
+  const formCtor = (g.HTMLFormElement ?? win?.HTMLFormElement) as
+    | { prototype?: Record<string, unknown> }
+    | undefined;
+  if (formCtor?.prototype) {
+    prototypes.add(formCtor.prototype);
+  }
+  const doc = g.document as { createElement?: (tag: string) => unknown } | undefined;
+  if (doc && typeof doc.createElement === "function") {
+    const sampleForm = doc.createElement("form");
+    const sampleProto = sampleForm && typeof sampleForm === "object"
+      ? (Object.getPrototypeOf(sampleForm) as Record<string, unknown> | null)
+      : null;
+    if (sampleProto && sampleProto !== Object.prototype) {
+      prototypes.add(sampleProto);
+    }
+  }
+  for (const proto of prototypes) {
+    proto.submit = function (this: DomElementLike): void {
+      submitForm(this, null, false);
+    };
+    proto.requestSubmit = function (this: DomElementLike, submitter?: DomElementLike | null): void {
+      submitForm(this, submitter ?? null, true);
+    };
+  }
 }
