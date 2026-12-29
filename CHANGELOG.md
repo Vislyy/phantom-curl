@@ -5,6 +5,16 @@ All notable changes to **PhantomCurl** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-29
+
+### Added
+- **Full `asyncio` API (`AsyncPhantomClient`, `AsyncPage`, `AsyncElement`):** Added native asynchronous counterparts for concurrent HTTP requests and parallel virtual browser tabs via `asyncio.gather()`, exported from the top-level `phantom_curl` package.
+- **Asynchronous Network Layer (`AsyncNetworkSession` & `_BaseNetworkSession`):** Backed by `curl_cffi.requests.AsyncSession` with shared cookie jar, `HttpOnly` tracking, exponential-backoff retries (`asyncio.sleep`), proxy normalization, and `StorageState` export/import.
+- **Non-blocking Deno Subprocess IPC (`AsyncDenoContext` & `deno_ipc`):** Uses `asyncio.create_subprocess_exec`, `asyncio.Lock` request serialization, background `asyncio.Task` stderr draining, a 32 MiB `StreamReader` line limit for large DOM snapshots, and clean `TimeoutError` / `CancelledError` subprocess termination.
+- **Pure-`asyncio` Page Bridges:** Added `AsyncFetchInterceptor` (executing queued `fetch()`/`XHR` batches concurrently via `asyncio.gather()` with RFC 9110 per-hop redirects and `OriginPolicy`), `AsyncModuleProxyServer` (threadless loopback HTTP/1.1 proxy on `asyncio.start_server`), `AsyncModuleLoader`, and `AsyncDOMBuilder`.
+- **Shared Sans-I/O Utilities:** Extracted `_BaseNetworkSession`, `deno_ipc.py`, `_BaseFetchInterceptor`, `_BaseModuleProxy`, and `utils/html_utils.py` (`prepare_saved_html`) so sync and async stacks share identical protocol, security, and HTML snapshot behavior.
+- **Async Test Suite:** Added `pytest-asyncio` dev dependency and 25 new async tests across `test_async_session.py`, `test_async_client.py`, `test_async_deno_context.py`, and `test_async_page.py`.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added
