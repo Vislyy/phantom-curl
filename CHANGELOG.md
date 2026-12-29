@@ -5,6 +5,26 @@ All notable changes to **PhantomCurl** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-29
+
+### Added
+- **Keyboard Interactions & `KeyboardEvent`:** Added `Element.press(key)` and `AsyncElement.press(key)` dispatching `KeyboardEvent` (`keydown` -> optional `keypress` -> default action -> `keyup`) with modifier combos (`"Control+A"`, `"Shift+Tab"`, etc.), implicit `GET`/`POST` form submission on `Enter` in `<input>`, click activation on `Enter`/`Space` for `<button>`/`<a href>`, `<textarea>` newlines, and `Backspace`/character input.
+- **Live Viewport `IntersectionObserver`:** Upgraded `IntersectionObserver` from a no-op stub to deliver batched asynchronous `IntersectionObserverEntry` notifications (`isIntersecting`, `intersectionRatio`, `boundingClientRect`, `intersectionRect`, `rootBounds`, `time`) with `unobserve()`, `disconnect()`, and `takeRecords()` support.
+- **`<script type="importmap">` Support:** `ModuleProxyServer` and `AsyncModuleProxyServer` now parse `<script type="importmap">` JSON and rewrite exact bare specifiers and trailing-slash prefix mappings through the local loopback proxy under `OriginPolicy`.
+- **Expanded Fetch & Form Ergonomics:**
+  - `fetch()` now accepts `string`, `URL`, and `Request` inputs (with relative URL resolution in `new Request('/path')`) plus `URLSearchParams` bodies.
+  - Fetch responses now expose `arrayBuffer()`, `blob()`, `bytes()`, and `clone()`.
+  - `new FormData(formElement)` collects enabled controls from HTML `<form>` elements.
+  - Added programmatic `HTMLFormElement.prototype.submit()` and `requestSubmit(submitter?)`, plus inline HTML `onclick="..."` and `onsubmit="..."` attribute handlers (including `return false` cancellation).
+- **Script Scheduling & SPA Polyfills:**
+  - External `<script defer>` scripts now execute after non-deferred scripts in document order before `DOMContentLoaded`.
+  - Added `requestIdleCallback`/`cancelIdleCallback`, `document.elementFromPoint()`/`elementsFromPoint()`, Navigation Timing mark normalization in `performance.measure()` (Next.js compatibility), and exposed Linkedom's `Event`/`CustomEvent`/`customElements` on `globalThis` with writable static `HTMLElement.observedAttributes`.
+- **Full MkDocs Material Documentation Site:** Added `mkdocs.yml`, `.github/workflows/docs.yml` (GitHub Pages auto-deploy), and comprehensive guides (`docs/index.md`, `getting-started.md`, `guides/sync.md`, `async-guide.md`, `browser-apis.md`, `api-reference.md`, `troubleshooting.md`).
+
+### Fixed
+- Guarded `_execute_script()`, `_execute_pending_scripts()`, `_finish_document_loading()`, and `_drain_runtime()` in both `Page` and `AsyncPage` with `is_alive` checks so timed-out scripts no longer raise secondary errors against a terminated Deno subprocess.
+- Avoided shared object references between `boundingClientRect` and `intersectionRect` in `IntersectionObserverEntry` serialization.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added

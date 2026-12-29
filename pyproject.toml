@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "phantom-curl"
-version = "0.3.0"
+version = "0.4.0"
 description = "HTTP client with TLS impersonation and an embedded JavaScript/DOM runtime"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,12 +46,14 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/Vislyy/phantom-curl"
+Documentation = "https://vislyy.github.io/phantom-curl/"
 Repository = "https://github.com/Vislyy/phantom-curl"
 Issues = "https://github.com/Vislyy/phantom-curl/issues"
 Changelog = "https://github.com/Vislyy/phantom-curl/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 captcha = ["2captcha-python>=1.2.0"]
+docs = ["mkdocs-material>=9.5"]
 dev = [
     "pytest>=7.0",
     "pytest-asyncio>=0.23.0",
