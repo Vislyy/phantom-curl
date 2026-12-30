@@ -1,0 +1,77 @@
+site_name: PhantomCurl
+site_description: Python HTTP client with browser TLS impersonation and a lightweight sandboxed Deno (V8) + Linkedom JavaScript/DOM runtime.
+site_url: https://vislyy.github.io/phantom-curl/
+repo_url: https://github.com/Vislyy/phantom-curl
+repo_name: Vislyy/phantom-curl
+edit_uri: edit/main/docs/
+
+exclude_docs: |
+  learning/**
+  roadmap.md
+  environment-bridge-walkthrough.md
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep purple
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep purple
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.tabs.sticky
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+    - content.tabs.link
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - def_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+      line_spans: __span
+      pygments_lang_class: true
+  - pymdownx.inlinehilite
+  - pymdownx.snippets
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - Guides:
+      - Synchronous Guide: guides/sync.md
+      - Asynchronous Guide (asyncio): async-guide.md
+      - Browser & Web APIs: browser-apis.md
+      - Troubleshooting & FAQ: troubleshooting.md
+  - API Reference: api-reference.md
+  - Architecture:
+      - System Architecture: architecture.md
+      - Learning Path: learning-path.md

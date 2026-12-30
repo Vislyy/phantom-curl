@@ -28,11 +28,16 @@ export interface CompletedNetworkResult {
 interface FetchResponseFacade {
   ok: boolean;
   status: number;
+  statusText: string;
   url: string;
   redirected: boolean;
   headers: Headers;
   text: () => Promise<string>;
   json: () => Promise<unknown>;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+  bytes: () => Promise<Uint8Array>;
+  blob: () => Promise<Blob>;
+  clone: () => FetchResponseFacade;
 }
 
 interface FetchResolver {
@@ -60,16 +65,43 @@ let pendingXhrs: QueuedRequest[] = [];
 let xhrInstances: Record<number, PhantomXMLHttpRequest> = Object.create(null);
 let nextXhrId = 0;
 
-function serializeFetchHeaders(headers: unknown): Record<string, string> {
-  if (!(headers instanceof Headers)) {
-    return (headers ?? {}) as Record<string, string>;
-  }
+const NativeRequest = globalThis.Request;
 
-  const serialized: Record<string, string> = Object.create(null);
-  for (const [name, value] of headers) {
-    serialized[name] = value;
+class PhantomRequest extends NativeRequest {
+  constructor(input: RequestInfo | URL, init?: RequestInit) {
+    if (typeof input === "string") {
+      const baseHref = ((globalThis as Record<string, unknown>).location as { href?: string } | undefined)?.href;
+      if (baseHref && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {
+        try {
+          super(new URL(input, baseHref).href, init);
+          return;
+        } catch {
+          // Fall through to native Request error handling.
+        }
+      }
+    }
+    super(input, init);
   }
-  return serialized;
+}
+
+function serializeFetchHeaders(headers: unknown): Record<string, string> {
+  if (headers instanceof Headers) {
+    const serialized: Record<string, string> = Object.create(null);
+    for (const [name, value] of headers) {
+      serialized[name] = value;
+    }
+    return serialized;
+  }
+  if (Array.isArray(headers)) {
+    const serialized: Record<string, string> = Object.create(null);
+    for (const entry of headers) {
+      if (Array.isArray(entry) && entry.length >= 2) {
+        serialized[String(entry[0])] = String(entry[1]);
+      }
+    }
+    return serialized;
+  }
+  return (headers ?? {}) as Record<string, string>;
 }
 
 function hasHeaderCaseInsensitive(headers: Record<string, string>, name: string): boolean {
@@ -119,10 +151,34 @@ export function installFetchBridge(): void {
   nextFetchId = 0;
 
   const g = globalThis as Record<string, unknown>;
+  g.Request = PhantomRequest;
+  const win = g.window as Record<string, unknown> | undefined;
+  if (win) {
+    win.Request = PhantomRequest;
+  }
+
   g.fetch = function fetch(input: unknown, init?: Record<string, unknown>): Promise<FetchResponseFacade> {
     return new Promise((resolve, reject) => {
-      if (typeof input !== "string") {
-        reject(new TypeError("PhantomCurl fetch requires a string URL"));
+      let url: string;
+      let requestMethod: string | undefined;
+      let requestHeadersSource: unknown = undefined;
+      let requestRedirect: string | undefined;
+      let requestSignal: unknown = undefined;
+      let requestObj: Request | null = null;
+
+      if (typeof input === "string") {
+        url = input;
+      } else if (input instanceof URL) {
+        url = input.href;
+      } else if (input instanceof NativeRequest) {
+        requestObj = input;
+        url = input.url;
+        requestMethod = input.method;
+        requestHeadersSource = input.headers;
+        requestRedirect = input.redirect;
+        requestSignal = input.signal;
+      } else {
+        reject(new TypeError("PhantomCurl fetch requires a string, URL, or Request input"));
         return;
       }
 
@@ -132,7 +188,7 @@ export function installFetchBridge(): void {
         return;
       }
 
-      const rawSignal = options.signal;
+      const rawSignal = options.signal !== undefined ? options.signal : requestSignal;
       const signal = rawSignal === undefined || rawSignal === null ? null : rawSignal;
       if (signal !== null && !(signal instanceof AbortSignal)) {
         reject(new TypeError("PhantomCurl fetch signal must be an AbortSignal"));
@@ -143,49 +199,71 @@ export function installFetchBridge(): void {
         return;
       }
 
-      const id = ++nextFetchId;
-      const method = options.method === undefined ? "GET" : String(options.method);
-      const redirect = options.redirect === undefined ? "follow" : String(options.redirect);
+      const method = options.method !== undefined ? String(options.method) : (requestMethod ?? "GET");
+      const redirect = options.redirect !== undefined ? String(options.redirect) : (requestRedirect ?? "follow");
       if (redirect !== "follow" && redirect !== "manual" && redirect !== "error") {
         reject(new TypeError(`Unsupported fetch redirect mode: ${redirect}`));
         return;
       }
-      const rawHeaders = options.headers === undefined ? {} : options.headers;
+      const rawHeaders = options.headers !== undefined ? options.headers : (requestHeadersSource ?? {});
       const headers = serializeFetchHeaders(rawHeaders);
-      const rawBody = options.body === undefined ? null : options.body;
-      const serializedFormData = rawBody instanceof FormData
-        ? serializeFormData(rawBody, headers)
-        : null;
-      const body = serializedFormData === null ? rawBody : serializedFormData.body;
-      const requestHeaders = serializedFormData === null ? headers : serializedFormData.headers;
 
-      const abortHandler = (): void => {
-        const pendingIndex = pendingFetches.findIndex((request) => request.id === id);
-        if (pendingIndex !== -1) {
-          pendingFetches.splice(pendingIndex, 1);
+      const enqueueRequest = (rawBody: unknown): void => {
+        const id = ++nextFetchId;
+        let body: unknown = rawBody;
+        let requestHeaders: Record<string, string> = headers;
+
+        if (rawBody instanceof FormData) {
+          const serializedFormData = serializeFormData(rawBody, headers);
+          body = serializedFormData.body;
+          requestHeaders = serializedFormData.headers;
+        } else if (rawBody instanceof URLSearchParams) {
+          body = rawBody.toString();
+          requestHeaders = { ...headers };
+          if (!hasHeaderCaseInsensitive(requestHeaders, "Content-Type")) {
+            requestHeaders["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+          }
         }
-        delete fetchResolvers[id];
-        reject(signal?.reason);
+
+        const abortHandler = (): void => {
+          const pendingIndex = pendingFetches.findIndex((request) => request.id === id);
+          if (pendingIndex !== -1) {
+            pendingFetches.splice(pendingIndex, 1);
+          }
+          delete fetchResolvers[id];
+          reject(signal?.reason);
+        };
+
+        fetchResolvers[id] = {
+          resolve,
+          reject,
+          signal,
+          abortHandler: signal === null ? null : abortHandler,
+        };
+
+        pendingFetches.push({
+          id,
+          url,
+          method,
+          headers: requestHeaders,
+          body,
+          redirect,
+        });
+
+        if (signal !== null) {
+          signal.addEventListener("abort", abortHandler, { once: true });
+        }
       };
 
-      fetchResolvers[id] = {
-        resolve,
-        reject,
-        signal,
-        abortHandler: signal === null ? null : abortHandler,
-      };
-
-      pendingFetches.push({
-        id,
-        url: input,
-        method,
-        headers: requestHeaders,
-        body,
-        redirect,
-      });
-
-      if (signal !== null) {
-        signal.addEventListener("abort", abortHandler, { once: true });
+      if (options.body !== undefined) {
+        enqueueRequest(options.body);
+      } else if (requestObj !== null && requestObj.body !== null && method.toUpperCase() !== "GET" && method.toUpperCase() !== "HEAD") {
+        requestObj.clone().text().then(
+          (textBody) => enqueueRequest(textBody),
+          (err) => reject(err),
+        );
+      } else {
+        enqueueRequest(null);
       }
     });
   };
@@ -211,21 +289,35 @@ export function completeFetch(id: number, result: CompletedNetworkResult): void 
   }
 
   const body = result.text ?? "";
-  resolver.resolve({
-    ok: Boolean(result.ok),
-    status: result.status ?? 0,
-    url: result.url ?? "",
-    redirected: Boolean(result.redirected),
-    headers: new Headers(result.headers ?? {}),
-    text: () => Promise.resolve(body),
-    json: () => {
-      try {
-        return Promise.resolve(JSON.parse(body));
-      } catch (error) {
-        return Promise.reject(error);
-      }
-    },
-  });
+  const buildResponse = (): FetchResponseFacade => {
+    const responseHeaders = new Headers(result.headers ?? {});
+    const contentType = responseHeaders.get("content-type") ?? "";
+    const encodeBytes = (): Uint8Array => new TextEncoder().encode(body);
+    return {
+      ok: Boolean(result.ok),
+      status: result.status ?? 0,
+      statusText: "",
+      url: result.url ?? "",
+      redirected: Boolean(result.redirected),
+      headers: responseHeaders,
+      text: () => Promise.resolve(body),
+      json: () => {
+        try {
+          return Promise.resolve(JSON.parse(body));
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      },
+      bytes: () => Promise.resolve(encodeBytes()),
+      arrayBuffer: () => {
+        const bytes = encodeBytes();
+        return Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
+      },
+      blob: () => Promise.resolve(new Blob([body], { type: contentType })),
+      clone: () => buildResponse(),
+    };
+  };
+  resolver.resolve(buildResponse());
 }
 
 class PhantomXMLHttpRequest {
