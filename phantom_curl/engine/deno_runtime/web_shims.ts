@@ -449,7 +449,7 @@ function isConnectedElement(el: ElementLike): boolean {
   let cur: unknown = el;
   let hops = 0;
   while (cur && typeof cur === "object" && hops < 512) {
-    if (cur === doc || cur === doc.documentElement || cur === doc.body) {
+    if (cur === doc || cur === doc.documentElement) {
       return true;
     }
     cur = (cur as ElementLike).parentNode;
@@ -727,17 +727,388 @@ function createAnimationStub(): Record<string, unknown> {
   return anim;
 }
 
+class PhantomDOMPointReadOnly {
+  readonly x: number;
+  readonly y: number;
+  readonly z: number;
+  readonly w: number;
+  constructor(x = 0, y = 0, z = 0, w = 1) {
+    this.x = Number(x) || 0;
+    this.y = Number(y) || 0;
+    this.z = Number(z) || 0;
+    this.w = Number(w) || 1;
+  }
+  static fromPoint(other?: { x?: number; y?: number; z?: number; w?: number }): PhantomDOMPointReadOnly {
+    return new PhantomDOMPointReadOnly(other?.x ?? 0, other?.y ?? 0, other?.z ?? 0, other?.w ?? 1);
+  }
+  toJSON(): Record<string, number> {
+    return { x: this.x, y: this.y, z: this.z, w: this.w };
+  }
+}
+
+class PhantomDOMPoint extends PhantomDOMPointReadOnly {
+  declare x: number;
+  declare y: number;
+  declare z: number;
+  declare w: number;
+  static override fromPoint(other?: { x?: number; y?: number; z?: number; w?: number }): PhantomDOMPoint {
+    return new PhantomDOMPoint(other?.x ?? 0, other?.y ?? 0, other?.z ?? 0, other?.w ?? 1);
+  }
+}
+
+class PhantomDOMQuad {
+  readonly p1: PhantomDOMPoint;
+  readonly p2: PhantomDOMPoint;
+  readonly p3: PhantomDOMPoint;
+  readonly p4: PhantomDOMPoint;
+  constructor(
+    p1?: { x?: number; y?: number; z?: number; w?: number },
+    p2?: { x?: number; y?: number; z?: number; w?: number },
+    p3?: { x?: number; y?: number; z?: number; w?: number },
+    p4?: { x?: number; y?: number; z?: number; w?: number },
+  ) {
+    this.p1 = PhantomDOMPoint.fromPoint(p1);
+    this.p2 = PhantomDOMPoint.fromPoint(p2);
+    this.p3 = PhantomDOMPoint.fromPoint(p3);
+    this.p4 = PhantomDOMPoint.fromPoint(p4);
+  }
+  static fromRect(rect?: { x?: number; y?: number; width?: number; height?: number }): PhantomDOMQuad {
+    const x = rect?.x ?? 0;
+    const y = rect?.y ?? 0;
+    const w = rect?.width ?? 0;
+    const h = rect?.height ?? 0;
+    return new PhantomDOMQuad({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h });
+  }
+  getBounds(): PhantomDOMRect {
+    const xs = [this.p1.x, this.p2.x, this.p3.x, this.p4.x];
+    const ys = [this.p1.y, this.p2.y, this.p3.y, this.p4.y];
+    const minX = Math.min(...xs);
+    const minY = Math.min(...ys);
+    return new PhantomDOMRect(minX, minY, Math.max(...xs) - minX, Math.max(...ys) - minY);
+  }
+}
+
+// --- In-memory Cache Storage API (`caches` / `CacheStorage` / `Cache`) ---
+const cacheBuckets = new Map<string, PhantomCache>();
+
+function normalizeCacheKey(request: unknown): string {
+  if (typeof request === "string") {
+    const base = ((globalThis as Record<string, unknown>).location as { href?: string } | undefined)?.href;
+    if (base) {
+      try {
+        return new URL(request, base).href;
+      } catch {
+        return request;
+      }
+    }
+    return request;
+  }
+  if (request && typeof request === "object" && "url" in request) {
+    return String((request as { url: unknown }).url);
+  }
+  return String(request);
+}
+
+class PhantomCache {
+  private readonly _entries = new Map<string, { request: unknown; response: unknown }>();
+
+  put(request: unknown, response: unknown): Promise<void> {
+    const key = normalizeCacheKey(request);
+    this._entries.set(key, { request, response });
+    return Promise.resolve();
+  }
+
+  match(request: unknown): Promise<unknown> {
+    const entry = this._entries.get(normalizeCacheKey(request));
+    if (!entry) return Promise.resolve(undefined);
+    const res = entry.response as { clone?: () => unknown };
+    return Promise.resolve(typeof res?.clone === "function" ? res.clone() : res);
+  }
+
+  matchAll(request?: unknown): Promise<unknown[]> {
+    if (request === undefined) {
+      return Promise.resolve(
+        Array.from(this._entries.values()).map((e) => {
+          const res = e.response as { clone?: () => unknown };
+          return typeof res?.clone === "function" ? res.clone() : res;
+        }),
+      );
+    }
+    return this.match(request).then((found) => (found === undefined ? [] : [found]));
+  }
+
+  delete(request: unknown): Promise<boolean> {
+    return Promise.resolve(this._entries.delete(normalizeCacheKey(request)));
+  }
+
+  keys(): Promise<unknown[]> {
+    return Promise.resolve(Array.from(this._entries.values()).map((e) => e.request));
+  }
+
+  add(request: unknown): Promise<void> {
+    const fetchFn = (globalThis as Record<string, unknown>).fetch as
+      | ((input: unknown) => Promise<unknown>)
+      | undefined;
+    if (typeof fetchFn !== "function") {
+      return Promise.resolve();
+    }
+    return fetchFn(request).then((response) => this.put(request, response));
+  }
+
+  addAll(requests: Iterable<unknown>): Promise<void> {
+    return Promise.all(Array.from(requests).map((req) => this.add(req))).then(() => undefined);
+  }
+}
+
+class PhantomCacheStorage {
+  open(cacheName: string): Promise<PhantomCache> {
+    const name = String(cacheName);
+    let cache = cacheBuckets.get(name);
+    if (!cache) {
+      cache = new PhantomCache();
+      cacheBuckets.set(name, cache);
+    }
+    return Promise.resolve(cache);
+  }
+
+  has(cacheName: string): Promise<boolean> {
+    return Promise.resolve(cacheBuckets.has(String(cacheName)));
+  }
+
+  delete(cacheName: string): Promise<boolean> {
+    return Promise.resolve(cacheBuckets.delete(String(cacheName)));
+  }
+
+  keys(): Promise<string[]> {
+    return Promise.resolve(Array.from(cacheBuckets.keys()));
+  }
+
+  async match(request: unknown): Promise<unknown> {
+    for (const cache of cacheBuckets.values()) {
+      const hit = await cache.match(request);
+      if (hit !== undefined) {
+        return hit;
+      }
+    }
+    return undefined;
+  }
+}
+
+export function resetCacheStorage(): void {
+  cacheBuckets.clear();
+}
+
+// --- XPathResult & XPathEvaluator (used by htmx and legacy XML/HTML tooling) ---
+const XPATH_RESULT_CONSTANTS = {
+  ANY_TYPE: 0,
+  NUMBER_TYPE: 1,
+  STRING_TYPE: 2,
+  BOOLEAN_TYPE: 3,
+  UNORDERED_NODE_ITERATOR_TYPE: 4,
+  ORDERED_NODE_ITERATOR_TYPE: 5,
+  UNORDERED_NODE_SNAPSHOT_TYPE: 6,
+  ORDERED_NODE_SNAPSHOT_TYPE: 7,
+  ANY_UNORDERED_NODE_TYPE: 8,
+  FIRST_ORDERED_NODE_TYPE: 9,
+} as const;
+
+class PhantomXPathResult {
+  static readonly ANY_TYPE = 0;
+  static readonly NUMBER_TYPE = 1;
+  static readonly STRING_TYPE = 2;
+  static readonly BOOLEAN_TYPE = 3;
+  static readonly UNORDERED_NODE_ITERATOR_TYPE = 4;
+  static readonly ORDERED_NODE_ITERATOR_TYPE = 5;
+  static readonly UNORDERED_NODE_SNAPSHOT_TYPE = 6;
+  static readonly ORDERED_NODE_SNAPSHOT_TYPE = 7;
+  static readonly ANY_UNORDERED_NODE_TYPE = 8;
+  static readonly FIRST_ORDERED_NODE_TYPE = 9;
+
+  readonly resultType: number;
+  readonly numberValue = NaN;
+  readonly stringValue = "";
+  readonly booleanValue = false;
+  readonly invalidIteratorState = false;
+  private readonly _nodes: unknown[];
+  private _index = 0;
+
+  constructor(nodes: unknown[], resultType = 0) {
+    this._nodes = nodes;
+    this.resultType = resultType || XPATH_RESULT_CONSTANTS.ORDERED_NODE_ITERATOR_TYPE;
+  }
+
+  get singleNodeValue(): unknown {
+    return this._nodes.length > 0 ? this._nodes[0] : null;
+  }
+
+  get snapshotLength(): number {
+    return this._nodes.length;
+  }
+
+  iterateNext(): unknown {
+    return this._index < this._nodes.length ? this._nodes[this._index++] : null;
+  }
+
+  snapshotItem(index: number): unknown {
+    return index >= 0 && index < this._nodes.length ? this._nodes[index] : null;
+  }
+}
+
+class PhantomXPathEvaluator {
+  createExpression(expression: string): { evaluate: (contextNode: unknown, type?: number) => PhantomXPathResult } {
+    return {
+      evaluate: (contextNode: unknown, type?: number) => this.evaluate(expression, contextNode, null, type),
+    };
+  }
+
+  createNSResolver(nodeResolver: unknown): { lookupNamespaceURI: () => null; node: unknown } {
+    return { lookupNamespaceURI: () => null, node: nodeResolver };
+  }
+
+  evaluate(
+    expression: string,
+    contextNode: unknown,
+    _resolver?: unknown,
+    type = 0,
+  ): PhantomXPathResult {
+    // Support common attribute/tag XPath queries (e.g. `.//*[@hx-get]`, `//div`)
+    const expr = String(expression ?? "").trim();
+    const ctx = contextNode as { querySelectorAll?: (s: string) => Iterable<unknown> } | null;
+    if (ctx && typeof ctx.querySelectorAll === "function") {
+      const attrMatch = expr.match(/^\.?\/\/(\*|[a-zA-Z0-9_-]+)\[@([a-zA-Z0-9_:-]+)\]$/);
+      if (attrMatch) {
+        const tag = attrMatch[1] === "*" ? "" : attrMatch[1];
+        const nodes = Array.from(ctx.querySelectorAll(`${tag}[${attrMatch[2]}]`));
+        return new PhantomXPathResult(nodes, type);
+      }
+      const tagMatch = expr.match(/^\.?\/\/([a-zA-Z0-9_-]+)$/);
+      if (tagMatch) {
+        const nodes = Array.from(ctx.querySelectorAll(tagMatch[1]));
+        return new PhantomXPathResult(nodes, type);
+      }
+    }
+    return new PhantomXPathResult([], type);
+  }
+}
+
+// --- Cookie Store API (`cookieStore`) bridged live to `document.cookie` ---
+function parseDocumentCookies(): Array<{ name: string; value: string }> {
+  const doc = (globalThis as Record<string, unknown>).document as { cookie?: string } | undefined;
+  const raw = doc?.cookie ?? "";
+  if (!raw) return [];
+  const out: Array<{ name: string; value: string }> = [];
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0) {
+      out.push({ name: trimmed.slice(0, eq).trim(), value: trimmed.slice(eq + 1) });
+    }
+  }
+  return out;
+}
+
+const COOKIE_STORE_API = {
+  get(nameOrOptions: string | { name?: string }): Promise<{ name: string; value: string } | null> {
+    const name = typeof nameOrOptions === "string" ? nameOrOptions : String(nameOrOptions?.name ?? "");
+    const found = parseDocumentCookies().find((c) => c.name === name) ?? null;
+    return Promise.resolve(found);
+  },
+  getAll(nameOrOptions?: string | { name?: string }): Promise<Array<{ name: string; value: string }>> {
+    const all = parseDocumentCookies();
+    if (nameOrOptions === undefined) {
+      return Promise.resolve(all);
+    }
+    const name = typeof nameOrOptions === "string" ? nameOrOptions : String(nameOrOptions?.name ?? "");
+    return Promise.resolve(all.filter((c) => c.name === name));
+  },
+  set(
+    nameOrOptions: string | { name: string; value: string; path?: string; domain?: string; expires?: number | Date; sameSite?: string },
+    value?: string,
+  ): Promise<void> {
+    const doc = (globalThis as Record<string, unknown>).document as { cookie?: string } | undefined;
+    if (!doc) return Promise.resolve();
+    if (typeof nameOrOptions === "string") {
+      doc.cookie = `${nameOrOptions}=${value ?? ""}; path=/`;
+    } else if (nameOrOptions && typeof nameOrOptions === "object") {
+      const parts = [`${nameOrOptions.name}=${nameOrOptions.value ?? ""}`];
+      parts.push(`path=${nameOrOptions.path ?? "/"}`);
+      if (nameOrOptions.domain) parts.push(`domain=${nameOrOptions.domain}`);
+      if (nameOrOptions.sameSite) parts.push(`SameSite=${nameOrOptions.sameSite}`);
+      doc.cookie = parts.join("; ");
+    }
+    return Promise.resolve();
+  },
+  delete(nameOrOptions: string | { name: string; path?: string }): Promise<void> {
+    const doc = (globalThis as Record<string, unknown>).document as { cookie?: string } | undefined;
+    if (!doc) return Promise.resolve();
+    const name = typeof nameOrOptions === "string" ? nameOrOptions : nameOrOptions.name;
+    const path = typeof nameOrOptions === "object" && nameOrOptions.path ? nameOrOptions.path : "/";
+    doc.cookie = `${name}=; path=${path}; Max-Age=0`;
+    return Promise.resolve();
+  },
+  addEventListener: () => {},
+  removeEventListener: () => {},
+};
+
 export function installWebShims(): void {
   const g = globalThis as Record<string, unknown>;
+  const defineGlobal = (name: string, value: unknown): void => {
+    try {
+      Object.defineProperty(globalThis, name, {
+        value,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {
+      try {
+        g[name] = value;
+      } catch {
+        // Ignore non-configurable host globals.
+      }
+    }
+  };
 
-  g.DOMRectReadOnly = PhantomDOMRectReadOnly;
-  g.DOMRect = PhantomDOMRect;
-  g.DOMMatrixReadOnly = PhantomDOMMatrixReadOnly;
-  g.DOMMatrix = PhantomDOMMatrix;
-  g.Path2D = PhantomPath2D;
-  g.CSSStyleSheet = PhantomCSSStyleSheet;
-  g.PerformanceObserver = PhantomPerformanceObserver;
-  g.BroadcastChannel = PhantomBroadcastChannel;
+  defineGlobal("DOMRectReadOnly", PhantomDOMRectReadOnly);
+  defineGlobal("DOMRect", PhantomDOMRect);
+  defineGlobal("DOMPointReadOnly", PhantomDOMPointReadOnly);
+  defineGlobal("DOMPoint", PhantomDOMPoint);
+  defineGlobal("DOMQuad", PhantomDOMQuad);
+  defineGlobal("DOMMatrixReadOnly", PhantomDOMMatrixReadOnly);
+  defineGlobal("DOMMatrix", PhantomDOMMatrix);
+  defineGlobal("Path2D", PhantomPath2D);
+  defineGlobal("CSSStyleSheet", PhantomCSSStyleSheet);
+  defineGlobal("PerformanceObserver", PhantomPerformanceObserver);
+  defineGlobal("BroadcastChannel", PhantomBroadcastChannel);
+  defineGlobal("Cache", PhantomCache);
+  defineGlobal("CacheStorage", PhantomCacheStorage);
+  defineGlobal("caches", new PhantomCacheStorage());
+  defineGlobal("XPathResult", PhantomXPathResult);
+  defineGlobal("XPathEvaluator", PhantomXPathEvaluator);
+  defineGlobal("cookieStore", COOKIE_STORE_API);
+  defineGlobal("screenX", 0);
+  defineGlobal("screenY", 0);
+  defineGlobal("screenLeft", 0);
+  defineGlobal("screenTop", 0);
+  defineGlobal("chrome", {
+    app: { isInstalled: false },
+    csi: () => ({}),
+    loadTimes: () => ({}),
+  });
+  defineGlobal("speechSynthesis", {
+    pending: false,
+    speaking: false,
+    paused: false,
+    onvoiceschanged: null,
+    getVoices: () => [],
+    speak: () => {},
+    cancel: () => {},
+    pause: () => {},
+    resume: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  });
 
   // `visualViewport`
   const vpListeners = new Map<string, Set<() => void>>();
@@ -843,6 +1214,102 @@ export function installWebShims(): void {
       addEventListener: () => {},
       removeEventListener: () => {},
     });
+
+    // Web Locks API (`navigator.locks`) — used by Supabase Auth, Firebase, SQLite/OPFS
+    defineNav("locks", {
+      async request(
+        name: string,
+        optionsOrCallback: unknown,
+        maybeCallback?: unknown,
+      ): Promise<unknown> {
+        const callback = typeof optionsOrCallback === "function" ? optionsOrCallback : maybeCallback;
+        const mode =
+          typeof optionsOrCallback === "object" && optionsOrCallback !== null && "mode" in optionsOrCallback
+            ? String((optionsOrCallback as { mode?: unknown }).mode ?? "exclusive")
+            : "exclusive";
+        if (typeof callback !== "function") {
+          throw new TypeError("navigator.locks.request requires a callback function");
+        }
+        return await (callback as (lock: { name: string; mode: string }) => unknown)({
+          name: String(name),
+          mode,
+        });
+      },
+      query: () => Promise.resolve({ held: [], pending: [] }),
+    });
+
+    // Storage Manager API (`navigator.storage`)
+    defineNav("storage", {
+      estimate: () => Promise.resolve({ usage: 0, quota: 1073741824 }),
+      persisted: () => Promise.resolve(false),
+      persist: () => Promise.resolve(false),
+    });
+
+    // ServiceWorkerContainer stub (`navigator.serviceWorker`)
+    const swRegistrationStub = {
+      scope: "/",
+      active: null,
+      installing: null,
+      waiting: null,
+      update: () => Promise.resolve(),
+      unregister: () => Promise.resolve(true),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    defineNav("serviceWorker", {
+      controller: null,
+      ready: Promise.resolve(swRegistrationStub),
+      register: () => Promise.resolve(swRegistrationStub),
+      getRegistration: () => Promise.resolve(undefined),
+      getRegistrations: () => Promise.resolve([]),
+      startMessages: () => {},
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+
+    // Battery Status API (`navigator.getBattery`)
+    defineNav("getBattery", () =>
+      Promise.resolve({
+        charging: true,
+        chargingTime: 0,
+        dischargingTime: Infinity,
+        level: 1,
+        onchargingchange: null,
+        onlevelchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }));
+
+    // Realistic desktop Chrome PDF plugins & mimeTypes (classic anti-bot check)
+    const pdfMime = { type: "application/pdf", suffixes: "pdf", description: "Portable Document Format" };
+    const pluginNames = [
+      "PDF Viewer",
+      "Chrome PDF Viewer",
+      "Chromium PDF Viewer",
+      "Microsoft Edge PDF Viewer",
+      "WebKit built-in PDF",
+    ];
+    const pluginsList = pluginNames.map((name) => ({
+      name,
+      filename: "internal-pdf-viewer",
+      description: "Portable Document Format",
+      length: 1,
+      0: pdfMime,
+      item: (i: number) => (i === 0 ? pdfMime : null),
+      namedItem: (t: string) => (t === "application/pdf" ? pdfMime : null),
+    }));
+    const pluginsProxy = Object.assign(pluginsList, {
+      item: (i: number) => pluginsList[i] ?? null,
+      namedItem: (name: string) => pluginsList.find((p) => p.name === name) ?? null,
+      refresh: () => {},
+    });
+    const mimeTypesList = [pdfMime];
+    const mimeTypesProxy = Object.assign(mimeTypesList, {
+      item: (i: number) => mimeTypesList[i] ?? null,
+      namedItem: (t: string) => (t === "application/pdf" ? pdfMime : null),
+    });
+    defineNav("plugins", pluginsProxy);
+    defineNav("mimeTypes", mimeTypesProxy);
     const uaBrands = [
       { brand: "Google Chrome", version: "131" },
       { brand: "Chromium", version: "131" },
@@ -1050,6 +1517,64 @@ export function installElementAndDocumentShims(rawWindow: Record<string, unknown
     }
     if (typeof elemProto.hasPointerCapture !== "function") {
       elemProto.hasPointerCapture = () => false;
+    }
+    if (typeof elemProto.requestFullscreen !== "function") {
+      elemProto.requestFullscreen = () => Promise.resolve();
+    }
+    if (typeof elemProto.requestPointerLock !== "function") {
+      elemProto.requestPointerLock = () => {};
+    }
+    if (typeof elemProto.setHTMLUnsafe !== "function") {
+      elemProto.setHTMLUnsafe = function (this: { innerHTML?: string }, html: string): void {
+        this.innerHTML = String(html ?? "");
+      };
+    }
+
+    // HTML `inert` and Popover API (`popover`, `showPopover`, `hidePopover`, `togglePopover`)
+    if (!Object.getOwnPropertyDescriptor(elemProto, "inert")) {
+      Object.defineProperty(elemProto, "inert", {
+        configurable: true,
+        enumerable: true,
+        get(this: ElementLike): boolean {
+          return Boolean(this.hasAttribute?.("inert"));
+        },
+        set(this: ElementLike, v: unknown): void {
+          if (v) this.setAttribute?.("inert", "");
+          else this.removeAttribute?.("inert");
+        },
+      });
+    }
+    const openPopovers = new WeakSet<object>();
+    if (!Object.getOwnPropertyDescriptor(elemProto, "popover")) {
+      Object.defineProperty(elemProto, "popover", {
+        configurable: true,
+        enumerable: true,
+        get(this: ElementLike): string | null {
+          return this.hasAttribute?.("popover") ? (this.getAttribute?.("popover") || "auto") : null;
+        },
+        set(this: ElementLike, v: unknown): void {
+          if (v === null || v === undefined) this.removeAttribute?.("popover");
+          else this.setAttribute?.("popover", String(v));
+        },
+      });
+    }
+    if (typeof elemProto.showPopover !== "function") {
+      elemProto.showPopover = function (this: object): void {
+        openPopovers.add(this);
+      };
+    }
+    if (typeof elemProto.hidePopover !== "function") {
+      elemProto.hidePopover = function (this: object): void {
+        openPopovers.delete(this);
+      };
+    }
+    if (typeof elemProto.togglePopover !== "function") {
+      elemProto.togglePopover = function (this: object, force?: boolean): boolean {
+        const shouldOpen = force === undefined ? !openPopovers.has(this) : Boolean(force);
+        if (shouldOpen) openPopovers.add(this);
+        else openPopovers.delete(this);
+        return shouldOpen;
+      };
     }
 
     if (typeof elemProto.scrollTo !== "function") {
@@ -1443,14 +1968,249 @@ export function installElementAndDocumentShims(rawWindow: Record<string, unknown
       if (typeof proto.setSelectionRange !== "function") {
         proto.setSelectionRange = () => {};
       }
+      if (!Object.getOwnPropertyDescriptor(proto, "form")) {
+        Object.defineProperty(proto, "form", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): ElementLike | null {
+            let cur = this.parentElement ?? null;
+            while (cur) {
+              if (String(cur.tagName ?? "").toUpperCase() === "FORM") {
+                return cur;
+              }
+              cur = cur.parentElement ?? null;
+            }
+            return null;
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(proto, "labels")) {
+        Object.defineProperty(proto, "labels", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): ElementLike[] {
+            const id = this.getAttribute?.("id");
+            if (!id || !doc?.querySelectorAll) return [];
+            return Array.from(doc.querySelectorAll(`label[for="${id.replace(/"/g, '\\"')}"]`));
+          },
+        });
+      }
     };
 
-    for (const controlTag of ["input", "textarea", "select"]) {
+    for (const controlTag of ["input", "textarea", "select", "button"]) {
       patchControlProto(Object.getPrototypeOf(doc.createElement(controlTag)) as Record<string, unknown> | null);
+    }
+
+    // Input-specific properties (`valueAsNumber`, `valueAsDate`, `indeterminate`, `stepUp`/`stepDown`)
+    const inputProto = Object.getPrototypeOf(doc.createElement("input")) as Record<string, unknown> | null;
+    if (inputProto && inputProto !== Object.prototype) {
+      if (!Object.getOwnPropertyDescriptor(inputProto, "valueAsNumber")) {
+        Object.defineProperty(inputProto, "valueAsNumber", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): number {
+            const raw = String(this.value ?? "").trim();
+            return raw === "" ? NaN : Number(raw);
+          },
+          set(this: ElementLike, n: unknown): void {
+            const num = Number(n);
+            this.value = Number.isNaN(num) ? "" : String(num);
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(inputProto, "valueAsDate")) {
+        Object.defineProperty(inputProto, "valueAsDate", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): Date | null {
+            const raw = String(this.value ?? "").trim();
+            if (!raw) return null;
+            const d = new Date(raw);
+            return Number.isNaN(d.getTime()) ? null : d;
+          },
+          set(this: ElementLike, d: unknown): void {
+            this.value = d instanceof Date && !Number.isNaN(d.getTime()) ? d.toISOString().slice(0, 10) : "";
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(inputProto, "indeterminate")) {
+        const indetMap = new WeakMap<object, boolean>();
+        Object.defineProperty(inputProto, "indeterminate", {
+          configurable: true,
+          enumerable: true,
+          get(this: object): boolean {
+            return indetMap.get(this) ?? false;
+          },
+          set(this: object, v: unknown): void {
+            indetMap.set(this, Boolean(v));
+          },
+        });
+      }
+      if (typeof inputProto.stepUp !== "function") {
+        inputProto.stepUp = function (this: ElementLike, n = 1): void {
+          const step = Number(this.getAttribute?.("step")) || 1;
+          const cur = Number(this.value || 0) || 0;
+          this.value = String(cur + step * (Number(n) || 1));
+        };
+      }
+      if (typeof inputProto.stepDown !== "function") {
+        inputProto.stepDown = function (this: ElementLike, n = 1): void {
+          const step = Number(this.getAttribute?.("step")) || 1;
+          const cur = Number(this.value || 0) || 0;
+          this.value = String(cur - step * (Number(n) || 1));
+        };
+      }
+    }
+
+    // Select-specific `selectedIndex` & `selectedOptions`
+    const selectProto = Object.getPrototypeOf(doc.createElement("select")) as Record<string, unknown> | null;
+    if (selectProto && selectProto !== Object.prototype) {
+      if (!Object.getOwnPropertyDescriptor(selectProto, "selectedIndex")) {
+        Object.defineProperty(selectProto, "selectedIndex", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike & { options?: ElementLike[] }): number {
+            const opts = Array.from(this.querySelectorAll?.("option") ?? []);
+            const idx = opts.findIndex((o) => Boolean((o as { selected?: boolean }).selected) || Boolean(o.hasAttribute?.("selected")));
+            return idx !== -1 ? idx : (opts.length > 0 ? 0 : -1);
+          },
+          set(this: ElementLike, idx: unknown): void {
+            const opts = Array.from(this.querySelectorAll?.("option") ?? []);
+            const target = Math.trunc(Number(idx));
+            opts.forEach((opt, i) => {
+              const isSel = i === target;
+              (opt as { selected?: boolean }).selected = isSel;
+              if (isSel) opt.setAttribute?.("selected", "");
+              else opt.removeAttribute?.("selected");
+            });
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(selectProto, "selectedOptions")) {
+        Object.defineProperty(selectProto, "selectedOptions", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): ElementLike[] {
+            const opts = Array.from(this.querySelectorAll?.("option") ?? []);
+            const selected = opts.filter((o) => Boolean((o as { selected?: boolean }).selected) || Boolean(o.hasAttribute?.("selected")));
+            return selected.length > 0 ? selected : (opts.length > 0 ? [opts[0]] : []);
+          },
+        });
+      }
+    }
+
+    // HTMLImageElement (`complete`, `naturalWidth`, `naturalHeight`, `decode`)
+    const imgProto = Object.getPrototypeOf(doc.createElement("img")) as Record<string, unknown> | null;
+    if (imgProto && imgProto !== Object.prototype) {
+      if (!Object.getOwnPropertyDescriptor(imgProto, "complete")) {
+        Object.defineProperty(imgProto, "complete", {
+          configurable: true,
+          enumerable: true,
+          get: () => true,
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(imgProto, "naturalWidth")) {
+        Object.defineProperty(imgProto, "naturalWidth", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): number {
+            return parsePx(this.getAttribute?.("width")) ?? 100;
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(imgProto, "naturalHeight")) {
+        Object.defineProperty(imgProto, "naturalHeight", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): number {
+            return parsePx(this.getAttribute?.("height")) ?? 100;
+          },
+        });
+      }
+      if (typeof imgProto.decode !== "function") {
+        imgProto.decode = () => Promise.resolve();
+      }
+    }
+
+    // HTMLScriptElement.supports(type)
+    const scriptCtor = rawWindow.HTMLScriptElement as Record<string, unknown> | undefined;
+    if (scriptCtor && typeof scriptCtor.supports !== "function") {
+      scriptCtor.supports = (type: unknown): boolean => {
+        const normalized = String(type ?? "").trim().toLowerCase();
+        return normalized === "classic" || normalized === "module" || normalized === "importmap";
+      };
+    }
+
+    // HTMLElement contentEditable / isContentEditable
+    if (htmlElemProto && !Object.getOwnPropertyDescriptor(htmlElemProto, "contentEditable")) {
+      Object.defineProperty(htmlElemProto, "contentEditable", {
+        configurable: true,
+        enumerable: true,
+        get(this: ElementLike): string {
+          return this.getAttribute?.("contenteditable") ?? "inherit";
+        },
+        set(this: ElementLike, v: unknown): void {
+          this.setAttribute?.("contenteditable", String(v));
+        },
+      });
+    }
+    if (htmlElemProto && !Object.getOwnPropertyDescriptor(htmlElemProto, "isContentEditable")) {
+      Object.defineProperty(htmlElemProto, "isContentEditable", {
+        configurable: true,
+        enumerable: true,
+        get(this: ElementLike): boolean {
+          const val = String(this.getAttribute?.("contenteditable") ?? "").toLowerCase();
+          return val === "" ? Boolean(this.hasAttribute?.("contenteditable")) : val === "true" || val === "plaintext-only";
+        },
+      });
     }
 
     const formProto = Object.getPrototypeOf(doc.createElement("form")) as Record<string, unknown> | null;
     if (formProto && formProto !== Object.prototype) {
+      if (!Object.getOwnPropertyDescriptor(formProto, "elements")) {
+        Object.defineProperty(formProto, "elements", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): unknown {
+            if (String(this.tagName ?? "").toUpperCase() !== "FORM") {
+              return undefined;
+            }
+            const controls = Array.from(
+              this.querySelectorAll?.("input, textarea, select, button, fieldset, output") ?? [],
+            );
+            const collection = Object.assign(controls, {
+              item(idx: number): ElementLike | null {
+                return idx >= 0 && idx < controls.length ? controls[idx] : null;
+              },
+              namedItem(name: string): ElementLike | null {
+                const key = String(name);
+                return controls.find((c) => c.getAttribute?.("name") === key || c.getAttribute?.("id") === key) ?? null;
+              },
+            });
+            for (const ctrl of controls) {
+              const name = ctrl.getAttribute?.("name") || ctrl.getAttribute?.("id");
+              if (name && !(name in collection)) {
+                (collection as unknown as Record<string, unknown>)[name] = ctrl;
+              }
+            }
+            return collection;
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(formProto, "length")) {
+        Object.defineProperty(formProto, "length", {
+          configurable: true,
+          enumerable: true,
+          get(this: ElementLike): unknown {
+            if (String(this.tagName ?? "").toUpperCase() !== "FORM") {
+              return undefined;
+            }
+            return Array.from(
+              this.querySelectorAll?.("input, textarea, select, button, fieldset, output") ?? [],
+            ).length;
+          },
+        });
+      }
       if (typeof formProto.checkValidity !== "function") {
         formProto.checkValidity = function (this: ElementLike): boolean {
           let allValid = true;
@@ -1629,8 +2389,36 @@ export function installElementAndDocumentShims(rawWindow: Record<string, unknown
       }
     }
 
-    // --- Document metadata & FontFaceSet / styleSheets ---
+    // --- Document metadata, XPath, fullscreen, FontFaceSet & styleSheets ---
+    const docCtor = rawWindow.Document as Record<string, unknown> | undefined;
+    if (docCtor && typeof docCtor.parseHTMLUnsafe !== "function") {
+      docCtor.parseHTMLUnsafe = (html: string): unknown => {
+        const parentUrl = ((g.location as { href?: string } | undefined)?.href) ?? "about:blank";
+        return parseHTML(String(html ?? ""), { url: parentUrl }).document;
+      };
+    }
     if (doc) {
+      if (typeof doc.evaluate !== "function") {
+        const xpathEvaluator = new PhantomXPathEvaluator();
+        doc.evaluate = (expr: string, ctx: unknown, resolver?: unknown, type?: number) =>
+          xpathEvaluator.evaluate(expr, ctx, resolver, type);
+      }
+      if (typeof doc.caretRangeFromPoint !== "function") {
+        doc.caretRangeFromPoint = () => null;
+      }
+      if (typeof doc.caretPositionFromPoint !== "function") {
+        doc.caretPositionFromPoint = () => null;
+      }
+      if (typeof doc.exitFullscreen !== "function") {
+        doc.exitFullscreen = () => Promise.resolve();
+      }
+      if (!("fullscreenElement" in doc)) doc.fullscreenElement = null;
+      if (!("fullscreenEnabled" in doc)) doc.fullscreenEnabled = false;
+      if (!("pictureInPictureEnabled" in doc)) doc.pictureInPictureEnabled = false;
+      if (!("pictureInPictureElement" in doc)) doc.pictureInPictureElement = null;
+      if (!("dir" in doc)) doc.dir = "";
+      if (!("designMode" in doc)) doc.designMode = "off";
+      if (!("lastModified" in doc)) doc.lastModified = "01/01/1970 00:00:00";
       if (typeof doc.execCommand !== "function") {
         doc.execCommand = () => false;
       }

@@ -285,13 +285,24 @@ export function installDocumentLifecycle(): void {
   });
 }
 
+function safeDispatchLifecycleEvent(target: EventCapableTarget | undefined, event: Event): void {
+  if (!target?.dispatchEvent) {
+    return;
+  }
+  try {
+    target.dispatchEvent(event);
+  } catch (error) {
+    console.error(`Lifecycle event "${event.type}" listener failed:`, error);
+  }
+}
+
 export function fireDomContentLoaded(): void {
   const g = getGlobal();
   const doc = g.document as EventCapableTarget;
   const win = g.window as WindowLike;
   documentReadyState = "interactive";
-  doc.dispatchEvent(new win.Event("readystatechange"));
-  doc.dispatchEvent(new win.Event("DOMContentLoaded"));
+  safeDispatchLifecycleEvent(doc, new win.Event("readystatechange"));
+  safeDispatchLifecycleEvent(doc, new win.Event("DOMContentLoaded"));
 }
 
 export function fireWindowLoad(): void {
@@ -299,15 +310,15 @@ export function fireWindowLoad(): void {
   const doc = g.document as EventCapableTarget | undefined;
   const win = g.window as WindowLike;
   documentReadyState = "complete";
-  doc?.dispatchEvent(new win.Event("readystatechange"));
-  win.dispatchEvent(new win.Event("load"));
+  safeDispatchLifecycleEvent(doc, new win.Event("readystatechange"));
+  safeDispatchLifecycleEvent(win, new win.Event("load"));
   const PageTransitionCtor = g.PageTransitionEvent as
     | (new (type: string, init?: { persisted?: boolean }) => Event)
     | undefined;
   const pageshow = typeof PageTransitionCtor === "function"
     ? new PageTransitionCtor("pageshow", { persisted: false })
     : new win.Event("pageshow");
-  win.dispatchEvent(pageshow);
+  safeDispatchLifecycleEvent(win, pageshow);
 }
 
 export function installCookieBridge(initialCookieString: string): void {

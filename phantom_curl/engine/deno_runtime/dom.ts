@@ -162,6 +162,38 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "CSSStyleSheet",
   "DOMRect",
   "DOMRectReadOnly",
+  "DOMPoint",
+  "DOMPointReadOnly",
+  "DOMQuad",
+  "DOMMatrix",
+  "DOMMatrixReadOnly",
+  "Path2D",
+  "MediaQueryList",
+  "XPathEvaluator",
+  "XPathResult",
+  "indexedDB",
+  "IDBFactory",
+  "IDBDatabase",
+  "IDBTransaction",
+  "IDBObjectStore",
+  "IDBIndex",
+  "IDBRequest",
+  "IDBOpenDBRequest",
+  "IDBKeyRange",
+  "IDBCursor",
+  "IDBCursorWithValue",
+  "IDBVersionChangeEvent",
+  "caches",
+  "CacheStorage",
+  "Cache",
+  "cookieStore",
+  "speechSynthesis",
+  "chrome",
+  "Request",
+  "screenX",
+  "screenY",
+  "screenLeft",
+  "screenTop",
   "EventTarget",
   "Event",
   "CustomEvent",
@@ -196,6 +228,7 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "crypto",
   "console",
   "postMessage",
+  "reportError",
   "scrollTo",
   "scroll",
   "scrollBy",
@@ -328,7 +361,10 @@ function isNodeConnectedToDocument(node: unknown, doc: PhantomDocument): boolean
   let cur: unknown = node;
   let hops = 0;
   while (cur && typeof cur === "object" && hops < 512) {
-    if (cur === doc || cur === doc.documentElement || cur === doc.body) {
+    // Never access `doc.body` here: Linkedom's `document.body` getter lazily
+    // mutates the DOM via `head.after(body)` when no <body> exists, causing
+    // infinite recursion inside patched DOM insertion hooks.
+    if (cur === doc || cur === doc.documentElement) {
       return true;
     }
     cur = (cur as DynamicScriptCandidate).parentNode;
@@ -399,11 +435,15 @@ function maybeExecuteInsertedInlineScripts(inserted: unknown, parent: unknown, d
   if (!inserted || typeof inserted !== "object") {
     return;
   }
+  const candidate = inserted as DynamicScriptCandidate;
+  const nodeType = candidate.nodeType;
+  if (nodeType !== 1 && nodeType !== 11) {
+    return;
+  }
   if (!isNodeConnectedToDocument(parent, doc)) {
     return;
   }
-  const candidate = inserted as DynamicScriptCandidate;
-  if (candidate.nodeType === 1 && String(candidate.tagName ?? "").toUpperCase() === "SCRIPT") {
+  if (nodeType === 1 && String(candidate.tagName ?? "").toUpperCase() === "SCRIPT") {
     runInlineClassicScriptNode(inserted, doc);
     return;
   }
@@ -576,6 +616,14 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
       return nativeGlobalDispatchEvent(event);
     }
     if (event && typeof event === "object") {
+      const evRecord = event as unknown as Record<string, unknown>;
+      if (!Array.isArray(evRecord._path)) {
+        try {
+          evRecord._path = [];
+        } catch {
+          // Ignore frozen event objects.
+        }
+      }
       for (const prop of ["eventPhase", "target", "currentTarget"] as const) {
         let owner: object | null = event as unknown as object;
         let desc: PropertyDescriptor | undefined;
@@ -696,6 +744,28 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   });
   Object.defineProperty(globalThis, "dispatchEvent", {
     value: windowDispatchEvent,
+    writable: true,
+    configurable: true,
+  });
+
+  // Override `reportError()` so framework error reporters (e.g. React 18/19
+  // hydration warnings) dispatch a standard `ErrorEvent` on `window` and log
+  // to console without triggering a fatal Deno Worker crash.
+  Object.defineProperty(globalThis, "reportError", {
+    value(err: unknown): void {
+      const errorObj = err instanceof Error ? err : new Error(String(err));
+      console.error(errorObj);
+      try {
+        const ErrorEventCtor = (globalThis as Record<string, unknown>).ErrorEvent as
+          | (new (type: string, init?: { message?: string; error?: unknown }) => Event)
+          | undefined;
+        if (typeof ErrorEventCtor === "function") {
+          windowDispatchEvent(new ErrorEventCtor("error", { message: errorObj.message, error: errorObj }));
+        }
+      } catch {
+        // Ignore secondary dispatch errors.
+      }
+    },
     writable: true,
     configurable: true,
   });

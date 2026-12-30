@@ -179,18 +179,65 @@ export function createEventConstructors(
   BaseEvent: BaseEventCtor,
   BaseCustomEvent?: BaseEventCtor,
 ): EventConstructorSet {
+  // Ensure legacy `initEvent` / `initCustomEvent` exist (used by Alpine.js, Livewire, jQuery).
+  const baseEventProto = BaseEvent.prototype as unknown as Record<string, unknown>;
+  if (typeof baseEventProto.initEvent !== "function") {
+    baseEventProto.initEvent = function (
+      this: Record<string, unknown>,
+      type: string,
+      bubbles = false,
+      cancelable = false,
+    ): void {
+      const defineOrAssign = (prop: string, value: unknown): void => {
+        try {
+          Object.defineProperty(this, prop, {
+            value,
+            writable: true,
+            configurable: true,
+            enumerable: true,
+          });
+        } catch {
+          this[prop] = value;
+        }
+      };
+      defineOrAssign("type", String(type));
+      defineOrAssign("bubbles", Boolean(bubbles));
+      defineOrAssign("cancelable", Boolean(cancelable));
+    };
+  }
+
   const CustomEventCtor: BaseEventCtor = BaseCustomEvent ?? class PhantomCustomEvent extends BaseEvent {
     readonly detail: unknown;
     constructor(type: string, init: EventInit & { detail?: unknown } = {}) {
       super(type, init);
       this.detail = init.detail ?? null;
     }
-    initCustomEvent(type: string, bubbles = false, cancelable = false, detail: unknown = null): void {
-      const legacy = this as unknown as { initEvent?: (t: string, b?: boolean, c?: boolean) => void; detail: unknown };
-      legacy.initEvent?.(type, bubbles, cancelable);
-      legacy.detail = detail;
-    }
   };
+
+  const customProto = CustomEventCtor.prototype as unknown as Record<string, unknown>;
+  if (typeof customProto.initCustomEvent !== "function") {
+    customProto.initCustomEvent = function (
+      this: Record<string, unknown>,
+      type: string,
+      bubbles = false,
+      cancelable = false,
+      detail: unknown = null,
+    ): void {
+      if (typeof this.initEvent === "function") {
+        (this.initEvent as (t: string, b: boolean, c: boolean) => void)(type, bubbles, cancelable);
+      }
+      try {
+        Object.defineProperty(this, "detail", {
+          value: detail,
+          writable: true,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch {
+        this.detail = detail;
+      }
+    };
+  }
 
   class PhantomUIEvent extends BaseEvent {
     readonly view: unknown;
@@ -684,6 +731,16 @@ function isValidEventListener(listener: unknown): boolean {
 function makeEventMutableForLinkedom(event: unknown): void {
   if (!event || typeof event !== "object") {
     return;
+  }
+  const evRecord = event as Record<string, unknown>;
+  // Foreign events (e.g. Deno's native `ErrorEvent` from `reportError()`) lack
+  // Linkedom's internal `_path` array, causing `event._path.push(...)` to crash.
+  if (!Array.isArray(evRecord._path)) {
+    try {
+      evRecord._path = [];
+    } catch {
+      // Ignore frozen event objects.
+    }
   }
   for (const prop of ["eventPhase", "target", "currentTarget", "srcElement"] as const) {
     let owner: object | null = event as object;

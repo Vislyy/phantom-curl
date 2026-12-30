@@ -16,10 +16,12 @@
 
 import { installDomTraversalAndRange } from "./dom_traversal.ts";
 import { installEventConstructors } from "./events.ts";
+import { installIndexedDB, resetIndexedDB } from "./indexeddb.ts";
 import {
   installElementAndDocumentShims,
   installWebShims,
   resetBroadcastChannels,
+  resetCacheStorage,
 } from "./web_shims.ts";
 
 interface StyleLike {
@@ -960,9 +962,16 @@ function getSelectionImpl(): Record<string, unknown> {
     type: "None",
     toString: () => "",
     removeAllRanges: () => {},
+    empty: () => {},
     addRange: () => {},
     collapse: () => {},
+    collapseToStart: () => {},
+    collapseToEnd: () => {},
+    extend: () => {},
     selectAllChildren: () => {},
+    deleteFromDocument: () => {},
+    setBaseAndExtent: () => {},
+    containsNode: () => false,
     getRangeAt: () => {
       throw new DOMException("The index provided (0) is greater than the maximum bound (0).", "IndexSizeError");
     },
@@ -1178,6 +1187,8 @@ export function installBrowserApis(): void {
   defineScrollGetter("scrollY", () => currentScrollY);
   defineScrollGetter("pageYOffset", () => currentScrollY);
 
+  g.MediaQueryList = class PhantomMediaQueryList {};
+  installIndexedDB();
   installWebShims();
 }
 
@@ -1534,7 +1545,50 @@ export function installDomGlobals(rawWindow: Record<string, unknown>): void {
     }
   }
 
+  // Wrap Linkedom's `Text`, `Comment`, and `DocumentFragment` so `new Text("hi")`,
+  // `new Comment("x")`, and `new DocumentFragment()` work per DOM Living Standard
+  // instead of throwing `TypeError: Illegal constructor` (e.g. Preact/Fresh on deno.com).
+  const docForCtors = rawWindow.document as
+    | {
+      createTextNode?: (data: string) => unknown;
+      createComment?: (data: string) => unknown;
+      createDocumentFragment?: () => unknown;
+    }
+    | undefined;
+  if (docForCtors) {
+    const wrapDomCtor = (
+      name: "Text" | "Comment" | "DocumentFragment",
+      factory: (arg?: unknown) => unknown,
+    ): void => {
+      const origCtor = rawWindow[name] as { prototype?: object } | undefined;
+      const ctor = function (this: unknown, data?: unknown): unknown {
+        return factory(data);
+      };
+      if (origCtor?.prototype) {
+        ctor.prototype = origCtor.prototype;
+      }
+      g[name] = ctor;
+      rawWindow[name] = ctor;
+    };
+    if (typeof docForCtors.createTextNode === "function") {
+      wrapDomCtor("Text", (data) => docForCtors.createTextNode!(data === undefined ? "" : String(data)));
+    }
+    if (typeof docForCtors.createComment === "function") {
+      wrapDomCtor("Comment", (data) => docForCtors.createComment!(data === undefined ? "" : String(data)));
+    }
+    if (typeof docForCtors.createDocumentFragment === "function") {
+      wrapDomCtor("DocumentFragment", () => docForCtors.createDocumentFragment!());
+    }
+  }
+
+  // Expose `document.getSelection()` matching `window.getSelection()`.
+  if (rawDoc && typeof rawDoc.getSelection !== "function") {
+    rawDoc.getSelection = getSelectionImpl;
+  }
+
   resetBroadcastChannels();
+  resetCacheStorage();
+  resetIndexedDB();
   installEventConstructors(rawWindow);
   installDomTraversalAndRange(rawWindow);
   installElementAndDocumentShims(rawWindow);
