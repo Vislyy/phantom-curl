@@ -66,12 +66,9 @@ implement CORS, streams, or `Request`.
 Research topics: JSON-RPC across a Python/Deno process boundary, URL joining,
 and Promise microtasks / deterministic timer queues.
 
-For a detailed walkthrough of the `Headers` bridge, see
-[Headers and the fetch bridge](learning/headers-fetch-bridge.md). For the
-equivalent walkthrough of multipart form data, see
-[FormData and multipart fetch](learning/form-data-fetch.md). For cancellation
-of a queued fetch, see
-[AbortController and queued fetch cancellation](learning/abort-controller-fetch.md).
+See [Browser & Web APIs](browser-apis.md) and [Architecture](architecture.md)
+for the current fetch, `FormData`, `Headers`, and `AbortController`
+implementation details.
 
 Done means:
 
