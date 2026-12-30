@@ -69,6 +69,8 @@ export function installNavigationBridge(): void {
   const locationObject = g.location as MutableLocation;
   let currentHref = locationObject.href;
 
+  let currentHash = locationObject.hash;
+
   setLocationForHistoryFn = function (value: unknown): string {
     const nextLocation = new URL(String(value), currentHref);
     if (nextLocation.origin !== locationObject.origin) {
@@ -76,6 +78,7 @@ export function installNavigationBridge(): void {
     }
 
     currentHref = nextLocation.href;
+    currentHash = nextLocation.hash;
     locationObject.origin = nextLocation.origin;
     locationObject.protocol = nextLocation.protocol;
     locationObject.host = nextLocation.host;
@@ -83,9 +86,38 @@ export function installNavigationBridge(): void {
     locationObject.port = nextLocation.port;
     locationObject.pathname = nextLocation.pathname;
     locationObject.search = nextLocation.search;
-    locationObject.hash = nextLocation.hash;
     return currentHref;
   };
+
+  Object.defineProperty(locationObject, "hash", {
+    configurable: true,
+    enumerable: true,
+    get(): string {
+      return currentHash;
+    },
+    set(value: unknown): void {
+      const raw = String(value ?? "");
+      const normalized = raw === "" ? "" : (raw.startsWith("#") ? raw : `#${raw}`);
+      if (normalized === currentHash) {
+        return;
+      }
+      const oldURL = currentHref;
+      const nextUrl = new URL(currentHref);
+      nextUrl.hash = normalized;
+      currentHash = nextUrl.hash;
+      currentHref = nextUrl.href;
+      const win = g.window as (WindowLike & {
+        HashChangeEvent?: new (type: string, init?: { oldURL?: string; newURL?: string }) => Event;
+      }) | undefined;
+      if (win?.dispatchEvent) {
+        const HashCtor = win.HashChangeEvent ?? (g.HashChangeEvent as typeof win.HashChangeEvent);
+        const event = typeof HashCtor === "function"
+          ? new HashCtor("hashchange", { oldURL, newURL: currentHref })
+          : Object.assign(new win.Event("hashchange"), { oldURL, newURL: currentHref });
+        win.dispatchEvent(event);
+      }
+    },
+  });
 
   Object.defineProperty(locationObject, "href", {
     configurable: true,
@@ -153,6 +185,7 @@ export function installHistoryBridge(): void {
   let historyIndex = 0;
 
   const historyObject: Record<string, unknown> = {
+    scrollRestoration: "auto",
     pushState(state: unknown, _unused?: unknown, url?: unknown): void {
       const nextState = cloneHistoryState(state);
       const nextUrl = arguments.length < 3 || url === undefined
@@ -188,8 +221,11 @@ export function installHistoryBridge(): void {
       const entry = historyEntries[historyIndex];
       updateLocation(entry.url);
 
-      const event = new win.Event("popstate") as Event & { state?: unknown };
-      event.state = cloneHistoryState(entry.state);
+      const PopStateCtor = (g.PopStateEvent as (new (type: string, init?: { state?: unknown }) => Event) | undefined);
+      const stateCopy = cloneHistoryState(entry.state);
+      const event = typeof PopStateCtor === "function"
+        ? new PopStateCtor("popstate", { state: stateCopy })
+        : Object.assign(new win.Event("popstate"), { state: stateCopy });
       win.dispatchEvent(event);
     },
 
@@ -254,14 +290,24 @@ export function fireDomContentLoaded(): void {
   const doc = g.document as EventCapableTarget;
   const win = g.window as WindowLike;
   documentReadyState = "interactive";
+  doc.dispatchEvent(new win.Event("readystatechange"));
   doc.dispatchEvent(new win.Event("DOMContentLoaded"));
 }
 
 export function fireWindowLoad(): void {
   const g = getGlobal();
+  const doc = g.document as EventCapableTarget | undefined;
   const win = g.window as WindowLike;
   documentReadyState = "complete";
+  doc?.dispatchEvent(new win.Event("readystatechange"));
   win.dispatchEvent(new win.Event("load"));
+  const PageTransitionCtor = g.PageTransitionEvent as
+    | (new (type: string, init?: { persisted?: boolean }) => Event)
+    | undefined;
+  const pageshow = typeof PageTransitionCtor === "function"
+    ? new PageTransitionCtor("pageshow", { persisted: false })
+    : new win.Event("pageshow");
+  win.dispatchEvent(pageshow);
 }
 
 export function installCookieBridge(initialCookieString: string): void {

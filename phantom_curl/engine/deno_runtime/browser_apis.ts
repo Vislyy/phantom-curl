@@ -14,6 +14,14 @@
  *   and `Element.prototype.scrollIntoView()`
  */
 
+import { installDomTraversalAndRange } from "./dom_traversal.ts";
+import { installEventConstructors } from "./events.ts";
+import {
+  installElementAndDocumentShims,
+  installWebShims,
+  resetBroadcastChannels,
+} from "./web_shims.ts";
+
 interface StyleLike {
   getPropertyValue?(name: string): string;
   [key: string]: unknown;
@@ -115,16 +123,62 @@ const LINKEDOM_DOM_GLOBALS = [
   "HTMLTextAreaElement",
   "HTMLSelectElement",
   "HTMLOptionElement",
+  "HTMLOptGroupElement",
+  "HTMLDataListElement",
   "HTMLButtonElement",
   "HTMLFormElement",
+  "HTMLLabelElement",
+  "HTMLFieldSetElement",
+  "HTMLLegendElement",
+  "HTMLOutputElement",
+  "HTMLProgressElement",
+  "HTMLMeterElement",
   "HTMLAnchorElement",
+  "HTMLAreaElement",
+  "HTMLMapElement",
   "HTMLImageElement",
+  "HTMLPictureElement",
+  "HTMLSourceElement",
+  "HTMLTrackElement",
+  "HTMLMediaElement",
+  "HTMLVideoElement",
+  "HTMLAudioElement",
+  "HTMLCanvasElement",
+  "HTMLIFrameElement",
+  "HTMLTemplateElement",
+  "HTMLSlotElement",
+  "HTMLDetailsElement",
   "HTMLScriptElement",
   "HTMLStyleElement",
   "HTMLLinkElement",
+  "HTMLHeadElement",
+  "HTMLBodyElement",
+  "HTMLHtmlElement",
+  "HTMLTitleElement",
+  "HTMLMetaElement",
+  "HTMLBaseElement",
+  "HTMLParagraphElement",
+  "HTMLHeadingElement",
+  "HTMLUListElement",
+  "HTMLOListElement",
+  "HTMLLIElement",
+  "HTMLPreElement",
+  "HTMLBRElement",
+  "HTMLHRElement",
+  "HTMLTableElement",
+  "HTMLTableRowElement",
+  "HTMLTableCellElement",
+  "HTMLTimeElement",
+  "HTMLDataElement",
+  "HTMLObjectElement",
+  "HTMLEmbedElement",
   "SVGElement",
   "Document",
   "DocumentFragment",
+  "ShadowRoot",
+  "Attr",
+  "NamedNodeMap",
+  "NodeList",
   "Text",
   "Comment",
   "CharacterData",
@@ -625,29 +679,94 @@ class PhantomIntersectionObserver {
   }
 }
 
+interface ResizeObserverEntryLike {
+  target: unknown;
+  contentRect: DOMRectSnapshot;
+  borderBoxSize: readonly { inlineSize: number; blockSize: number }[];
+  contentBoxSize: readonly { inlineSize: number; blockSize: number }[];
+  devicePixelContentBoxSize: readonly { inlineSize: number; blockSize: number }[];
+}
+
 class PhantomResizeObserver {
-  private readonly _callback: unknown;
+  private readonly _callback: (entries: ResizeObserverEntryLike[], observer: PhantomResizeObserver) => void;
   private readonly _targets = new Set<unknown>();
+  private readonly _pendingTargets = new Set<unknown>();
+  private _flushTimerId: number | null = null;
 
   constructor(callback: unknown) {
     if (typeof callback !== "function") {
       throw new TypeError("ResizeObserver callback must be a function");
     }
-    this._callback = callback;
+    this._callback = callback as (
+      entries: ResizeObserverEntryLike[],
+      observer: PhantomResizeObserver,
+    ) => void;
+  }
+
+  private _buildEntry(target: unknown): ResizeObserverEntryLike {
+    const candidate = target as { getBoundingClientRect?: () => Partial<DOMRectSnapshot> };
+    const measured = typeof candidate?.getBoundingClientRect === "function"
+      ? candidate.getBoundingClientRect()
+      : null;
+    const width = measured && typeof measured.width === "number" ? measured.width : 100;
+    const height = measured && typeof measured.height === "number" ? measured.height : 20;
+    const contentRect = makeRect(0, 0, width, height);
+    const boxSize = Object.freeze([{ inlineSize: width, blockSize: height }]);
+    return {
+      target,
+      contentRect,
+      borderBoxSize: boxSize,
+      contentBoxSize: boxSize,
+      devicePixelContentBoxSize: boxSize,
+    };
+  }
+
+  private _scheduleFlush(): void {
+    if (this._flushTimerId !== null) {
+      return;
+    }
+    const g = globalThis as Record<string, unknown>;
+    const setTimeoutFn = g.setTimeout as ((fn: () => void, ms: number) => number) | undefined;
+    const flush = (): void => {
+      this._flushTimerId = null;
+      const targets = Array.from(this._pendingTargets).filter((t) => this._targets.has(t));
+      this._pendingTargets.clear();
+      if (targets.length > 0) {
+        const entries = targets.map((t) => this._buildEntry(t));
+        this._callback(entries, this);
+      }
+    };
+    if (typeof setTimeoutFn === "function") {
+      this._flushTimerId = setTimeoutFn(flush, 0);
+    } else {
+      queueMicrotask(flush);
+    }
   }
 
   observe(target: unknown): void {
-    if (target) {
+    if (target && typeof target === "object") {
       this._targets.add(target);
+      this._pendingTargets.add(target);
+      this._scheduleFlush();
     }
   }
 
   unobserve(target: unknown): void {
     this._targets.delete(target);
+    this._pendingTargets.delete(target);
   }
 
   disconnect(): void {
     this._targets.clear();
+    this._pendingTargets.clear();
+    if (this._flushTimerId !== null) {
+      const g = globalThis as Record<string, unknown>;
+      const clearTimeoutFn = g.clearTimeout as ((id: number) => void) | undefined;
+      if (typeof clearTimeoutFn === "function") {
+        clearTimeoutFn(this._flushTimerId);
+      }
+      this._flushTimerId = null;
+    }
   }
 }
 
@@ -1058,6 +1177,8 @@ export function installBrowserApis(): void {
   defineScrollGetter("pageXOffset", () => currentScrollX);
   defineScrollGetter("scrollY", () => currentScrollY);
   defineScrollGetter("pageYOffset", () => currentScrollY);
+
+  installWebShims();
 }
 
 function patchLinkedomDomMethods(rawWindow: Record<string, unknown>): void {
@@ -1098,6 +1219,124 @@ function patchLinkedomDomMethods(rawWindow: Record<string, unknown>): void {
           configurable: true,
         });
         record.getElementsByTagName = patched;
+      }
+
+      // Guard Linkedom's css-select against valid browser pseudo-classes it does not
+      // implement (`:target`, `:focus`, `:focus-visible`, `:hover`, `:popover-open`, etc.).
+      const isUnsupportedPseudoError = (err: unknown): boolean => {
+        const msg = err instanceof Error ? err.message : String(err);
+        return /Unknown pseudo-class|Unmatched selector|Unsupported pseudo/i.test(msg);
+      };
+
+      const resolveTargetId = (): string => {
+        const hash = String(((globalThis as Record<string, unknown>).location as { hash?: string } | undefined)?.hash ?? "");
+        return hash.startsWith("#") && hash.length > 1 ? decodeURIComponent(hash.slice(1)) : "";
+      };
+
+      const origQS = record.querySelector;
+      if (
+        Object.prototype.hasOwnProperty.call(proto, "querySelector") &&
+        typeof origQS === "function"
+      ) {
+        const patchedQS = function (this: { getElementById?: (id: string) => unknown }, selector: string) {
+          try {
+            return (origQS as (s: string) => unknown).call(this, selector);
+          } catch (err) {
+            if (!isUnsupportedPseudoError(err)) {
+              throw err;
+            }
+            const trimmed = String(selector ?? "").trim();
+            if (trimmed === ":target") {
+              const targetId = resolveTargetId();
+              const doc = (globalThis as Record<string, unknown>).document as
+                | { getElementById?: (id: string) => unknown }
+                | undefined;
+              return targetId && doc?.getElementById ? doc.getElementById(targetId) : null;
+            }
+            if (trimmed === ":focus" || trimmed === ":focus-visible") {
+              const doc = (globalThis as Record<string, unknown>).document as
+                | { activeElement?: unknown }
+                | undefined;
+              return doc?.activeElement ?? null;
+            }
+            return null;
+          }
+        };
+        record.querySelector = patchedQS;
+      }
+
+      const origQSA = record.querySelectorAll;
+      if (
+        Object.prototype.hasOwnProperty.call(proto, "querySelectorAll") &&
+        typeof origQSA === "function"
+      ) {
+        const patchedQSA = function (this: unknown, selector: string) {
+          try {
+            return (origQSA as (s: string) => unknown).call(this, selector);
+          } catch (err) {
+            if (!isUnsupportedPseudoError(err)) {
+              throw err;
+            }
+            const trimmed = String(selector ?? "").trim();
+            if (trimmed === ":target") {
+              const targetId = resolveTargetId();
+              const doc = (globalThis as Record<string, unknown>).document as
+                | { getElementById?: (id: string) => unknown }
+                | undefined;
+              const match = targetId && doc?.getElementById ? doc.getElementById(targetId) : null;
+              return match ? [match] : [];
+            }
+            return [];
+          }
+        };
+        record.querySelectorAll = patchedQSA;
+      }
+
+      const origMatches = record.matches;
+      if (
+        Object.prototype.hasOwnProperty.call(proto, "matches") &&
+        typeof origMatches === "function"
+      ) {
+        const patchedMatches = function (this: { id?: string }, selector: string): boolean {
+          try {
+            return Boolean((origMatches as (s: string) => boolean).call(this, selector));
+          } catch (err) {
+            if (!isUnsupportedPseudoError(err)) {
+              throw err;
+            }
+            const trimmed = String(selector ?? "").trim();
+            if (trimmed === ":target") {
+              const targetId = resolveTargetId();
+              return Boolean(targetId && this.id === targetId);
+            }
+            if (trimmed === ":focus" || trimmed === ":focus-visible") {
+              const doc = (globalThis as Record<string, unknown>).document as
+                | { activeElement?: unknown }
+                | undefined;
+              return doc?.activeElement === this;
+            }
+            return false;
+          }
+        };
+        record.matches = patchedMatches;
+      }
+
+      const origClosest = record.closest;
+      if (
+        Object.prototype.hasOwnProperty.call(proto, "closest") &&
+        typeof origClosest === "function"
+      ) {
+        const patchedClosest = function (this: unknown, selector: string): unknown {
+          try {
+            return (origClosest as (s: string) => unknown).call(this, selector);
+          } catch (err) {
+            if (!isUnsupportedPseudoError(err)) {
+              throw err;
+            }
+            return null;
+          }
+        };
+        record.closest = patchedClosest;
       }
 
       // Ensure libraries like jQuery/Sizzle recognize Linkedom DOM methods as native.
@@ -1197,6 +1436,25 @@ export function installDomGlobals(rawWindow: Record<string, unknown>): void {
   patchLinkedomDomMethods(rawWindow);
   patchAnchorUrlProperties(rawWindow);
 
+  // Add standard `document.getElementsByName(name)` omitted by Linkedom.
+  const getElementsByNameImpl = function (
+    this: { querySelectorAll?: (selector: string) => unknown },
+    name: string,
+  ): unknown {
+    if (typeof this.querySelectorAll !== "function") {
+      return [];
+    }
+    return this.querySelectorAll(`[name="${cssEscape(String(name ?? ""))}"]`);
+  };
+  const docProto = (rawWindow.Document as { prototype?: Record<string, unknown> } | undefined)?.prototype;
+  if (docProto && typeof docProto.getElementsByName !== "function") {
+    docProto.getElementsByName = getElementsByNameImpl;
+  }
+  const rawDoc = rawWindow.document as Record<string, unknown> | undefined;
+  if (rawDoc && typeof rawDoc.getElementsByName !== "function") {
+    rawDoc.getElementsByName = getElementsByNameImpl;
+  }
+
   const elementCtor = rawWindow.Element as { prototype?: Record<string, unknown> } | undefined;
   if (elementCtor?.prototype && typeof elementCtor.prototype.scrollIntoView !== "function") {
     elementCtor.prototype.scrollIntoView = function (): void {};
@@ -1223,8 +1481,42 @@ export function installDomGlobals(rawWindow: Record<string, unknown>): void {
     innerTextOwner = Object.getPrototypeOf(innerTextOwner);
   }
 
-  if (typeof g.HTMLDialogElement !== "function" && typeof rawWindow.HTMLElement === "function") {
-    g.HTMLDialogElement = rawWindow.HTMLElement;
+  // Provide fallback constructors for standard DOM classes omitted by Linkedom.
+  if (typeof rawWindow.HTMLElement === "function") {
+    for (const name of ["HTMLDialogElement", "HTMLTableSectionElement"]) {
+      if (typeof g[name] !== "function") {
+        g[name] = rawWindow.HTMLElement;
+        rawWindow[name] = rawWindow.HTMLElement;
+      }
+    }
+  }
+  if (typeof rawWindow.SVGElement === "function") {
+    for (const name of ["SVGSVGElement", "SVGPathElement", "SVGGElement"]) {
+      if (typeof g[name] !== "function") {
+        g[name] = rawWindow.SVGElement;
+        rawWindow[name] = rawWindow.SVGElement;
+      }
+    }
+  }
+  if (typeof rawWindow.Document === "function") {
+    for (const name of ["HTMLDocument", "XMLDocument"]) {
+      if (typeof g[name] !== "function") {
+        g[name] = rawWindow.Document;
+        rawWindow[name] = rawWindow.Document;
+      }
+    }
+  }
+  if (typeof rawWindow.NodeList === "function" && typeof g.HTMLCollection !== "function") {
+    g.HTMLCollection = rawWindow.NodeList;
+    rawWindow.HTMLCollection = rawWindow.NodeList;
+  }
+  const doc = rawWindow.document as { documentElement?: { classList?: object } } | undefined;
+  if (doc?.documentElement?.classList && typeof g.DOMTokenList !== "function") {
+    const tokenListCtor = Object.getPrototypeOf(doc.documentElement.classList)?.constructor;
+    if (typeof tokenListCtor === "function") {
+      g.DOMTokenList = tokenListCtor;
+      rawWindow.DOMTokenList = tokenListCtor;
+    }
   }
 
   // Linkedom defines static `HTMLElement.observedAttributes` as a getter-only
@@ -1242,15 +1534,8 @@ export function installDomGlobals(rawWindow: Record<string, unknown>): void {
     }
   }
 
-  if (typeof rawWindow.Event === "function") {
-    g.Event = rawWindow.Event;
-    if (typeof rawWindow.CustomEvent === "function") {
-      g.CustomEvent = rawWindow.CustomEvent;
-    }
-    const KeyboardEventCtor = createKeyboardEventClass(
-      rawWindow.Event as new (type: string, init?: EventInit) => Event,
-    );
-    g.KeyboardEvent = KeyboardEventCtor;
-    rawWindow.KeyboardEvent = KeyboardEventCtor;
-  }
+  resetBroadcastChannels();
+  installEventConstructors(rawWindow);
+  installDomTraversalAndRange(rawWindow);
+  installElementAndDocumentShims(rawWindow);
 }

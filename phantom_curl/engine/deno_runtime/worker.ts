@@ -27,8 +27,10 @@ globalThis.addEventListener("unhandledrejection", (event) => {
   rawStderr("[Deno Worker] Unhandled promise rejection:", event.reason);
 });
 
-// Hide Deno internals from untrusted page JavaScript.
+// Hide Deno and Node-compat host globals from untrusted page JavaScript
+// (otherwise `process.env` proxies throw `Deno is not defined` and leak runtime identity).
 Reflect.deleteProperty(globalThis, "Deno");
+Reflect.deleteProperty(globalThis, "process");
 
 workerScope.addEventListener("message", async (event: MessageEvent) => {
   const request = event.data;

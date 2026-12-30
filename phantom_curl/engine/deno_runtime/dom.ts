@@ -162,6 +162,7 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "CSSStyleSheet",
   "DOMRect",
   "DOMRectReadOnly",
+  "EventTarget",
   "Event",
   "CustomEvent",
   "UIEvent",
@@ -551,6 +552,9 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
     : null;
 
   const windowAddEventListener = (type: string, listener: unknown, options?: unknown): void => {
+    if (!listener || (typeof listener !== "function" && typeof listener !== "object")) {
+      return;
+    }
     if (type === "unhandledrejection") {
       nativeGlobalAddEventListener(type, listener as EventListenerOrEventListenerObject, options as AddEventListenerOptions);
       return;
@@ -558,6 +562,9 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
     rawAddEventListener?.(type, listener, options);
   };
   const windowRemoveEventListener = (type: string, listener: unknown, options?: unknown): void => {
+    if (!listener || (typeof listener !== "function" && typeof listener !== "object")) {
+      return;
+    }
     if (type === "unhandledrejection") {
       nativeGlobalRemoveEventListener(type, listener as EventListenerOrEventListenerObject, options as EventListenerOptions);
       return;
@@ -567,6 +574,29 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   const windowDispatchEvent = (event: Event): boolean => {
     if (event && event.type === "unhandledrejection") {
       return nativeGlobalDispatchEvent(event);
+    }
+    if (event && typeof event === "object") {
+      for (const prop of ["eventPhase", "target", "currentTarget"] as const) {
+        let owner: object | null = event as unknown as object;
+        let desc: PropertyDescriptor | undefined;
+        while (owner && owner !== Object.prototype) {
+          desc = Object.getOwnPropertyDescriptor(owner, prop);
+          if (desc) break;
+          owner = Object.getPrototypeOf(owner);
+        }
+        if (desc && desc.get && !desc.set) {
+          try {
+            Object.defineProperty(event, prop, {
+              value: (event as unknown as Record<string, unknown>)[prop],
+              writable: true,
+              configurable: true,
+              enumerable: true,
+            });
+          } catch {
+            // Ignore non-configurable properties.
+          }
+        }
+      }
     }
     return rawDispatchEvent ? Boolean(rawDispatchEvent(event)) : false;
   };
@@ -762,6 +792,17 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   phantomGlobal.Image = ImageConstructor as unknown as PhantomGlobal["Image"];
 
   const parsedHref = new URL(url);
+  let currentDomain = parsedHref.hostname;
+  Object.defineProperty(document, "domain", {
+    configurable: true,
+    enumerable: true,
+    get(): string {
+      return currentDomain;
+    },
+    set(value: unknown): void {
+      currentDomain = String(value ?? "");
+    },
+  });
   const locationObj = {
     href: url,
     origin: parsedHref.origin,
