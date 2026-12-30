@@ -69,15 +69,31 @@ PhantomCurl combines **`curl_cffi`** (Chrome/Safari TLS & HTTP/2 fingerprints), 
 
 ---
 
+## Benchmarks
+
+Local reproducible run (`python benchmarks/compare.py`, 12 JS-rendered pages with inline scripts + `fetch()` + 20 DOM cards each = **240 cards total**):
+
+| Engine | Total (12 pages) | Avg / page | JS Cards | RAM / tab | Subprocesses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `curl_cffi` (HTTP only) | `0.01s` | `0.4 ms` | `0 / 240` | — | `0` |
+| **PhantomCurl Sync** (1 warm `Page`) | **`1.78s`** | **`148.4 ms`** | **`240 / 240`** | **`69.1 MB`** | **`1`** |
+| **PhantomCurl Async** (4 warm tabs) | **`0.80s`** | **`66.3 ms`** | **`240 / 240`** | **`64.1 MB`** | **`4`** |
+
+---
+
 ## How It Works
 
 ```mermaid
-flowchart LR
-    Py["Python App<br/>PhantomClient / AsyncPhantomClient"] --> Net["Network Layer<br/>curl_cffi (TLS + Cookies + Retries)"]
-    Py --> Page["Page / AsyncPage<br/>HTML + Scripts + Timers + Storage"]
-    Page <-->|"JSON-RPC over stdin/stdout"| Deno["Sandboxed Deno (V8)<br/>Warm Web Worker + Linkedom DOM"]
-    Deno -.->|"fetch() / XHR queue"| Net
-    Deno -.->|"ES Modules (127.0.0.1 proxy)"| Net
+flowchart TD
+    Py["Python App<br/>PhantomClient / AsyncPhantomClient"]
+    Net["Network Layer<br/>curl_cffi (TLS + Cookies + Retries)"]
+    Page["Page & Bridge Layer<br/>HTML, Scripts, Timers, Forms, Storage"]
+    Deno["Sandboxed Deno (V8) Subprocess<br/>Warm Web Worker + Linkedom DOM"]
+
+    Py --> Net
+    Py --> Page
+    Page <-->|"JSON-RPC over stdin/stdout"| Deno
+    Deno -.->|"fetch() / XHR / ES-module proxy (127.0.0.1)"| Net
 ```
 
 1. **All network traffic stays in Python (`curl_cffi`):** Deno runs **without `--allow-net`**, without filesystem write access, and with `globalThis.Deno` removed inside each Web Worker. Every `fetch()`, `XMLHttpRequest`, external `<script>`, and ES module import is routed through your configured TLS profile, proxies, cookies, and `OriginPolicy`.

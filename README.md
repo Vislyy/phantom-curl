@@ -1,59 +1,95 @@
+<div align="center">
+
 # 🕵️‍♂️ PhantomCurl
 
-[![PyPI version](https://img.shields.io/pypi/v/phantom-curl.svg)](https://pypi.org/project/phantom-curl/)
+**Browser TLS impersonation (`curl_cffi`) + a sandboxed Deno (V8) & Linkedom runtime — without shipping 500 MB Chromium.**
+
+[![PyPI version](https://img.shields.io/pypi/v/phantom-curl.svg?color=6d28d9)](https://pypi.org/project/phantom-curl/)
 [![Python versions](https://img.shields.io/pypi/pyversions/phantom-curl.svg)](https://pypi.org/project/phantom-curl/)
+[![OS](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-blue.svg)](https://github.com/Vislyy/phantom-curl/actions/workflows/ci.yml)
 [![CI](https://github.com/Vislyy/phantom-curl/actions/workflows/ci.yml/badge.svg)](https://github.com/Vislyy/phantom-curl/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-MkDocs%20Material-526CFE.svg)](https://vislyy.github.io/phantom-curl/)
+[![Docs](https://img.shields.io/badge/docs-MkDocs%20Material-06b6d4.svg)](https://vislyy.github.io/phantom-curl/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Vislyy/phantom-curl/blob/main/LICENSE)
 
-**PhantomCurl** is a Python library for HTTP requests with TLS impersonation and a lightweight HTML/JavaScript environment powered by `curl_cffi`, **Deno**, and **Linkedom**.
+[Documentation](https://vislyy.github.io/phantom-curl/) ·
+[Getting Started](https://vislyy.github.io/phantom-curl/getting-started/) ·
+[Async Guide](https://vislyy.github.io/phantom-curl/async-guide/) ·
+[Browser APIs](https://vislyy.github.io/phantom-curl/browser-apis/) ·
+[API Reference](https://vislyy.github.io/phantom-curl/api-reference/) ·
+[Changelog](https://github.com/Vislyy/phantom-curl/blob/main/CHANGELOG.md)
 
-No Selenium, Playwright, or full browser binary. It can parse a page, run classic scripts and native V8 ES modules inside a sandboxed Deno subprocess, and inspect or modify its DOM from Python. It deliberately implements a documented browser-like subset rather than claiming to replace a full browser.
+</div>
 
-> [!WARNING]
-> **Project status: educational and experimental.** PhantomCurl is a learning project and is not feature-complete or ready for production use. Its JavaScript, DOM, networking, and browser API support intentionally cover only documented subsets; complex websites may fail or behave differently from a real browser.
+---
 
-## 🎯 Why PhantomCurl?
+## Why PhantomCurl?
 
-- **The `requests`/`httpx` problem:** They can't execute JS. Many sites render content or compute tokens in JavaScript.
-- **The Selenium/Playwright problem:** Full browsers eat ~500+ MB of RAM across 10+ processes and ship >500 MB binaries.
-- **The PhantomCurl solution:** A sandboxed **Deno** (V8) subprocess (~50 MB RAM, single process) paired with **Linkedom** for DOM manipulation and **`curl_cffi`** for browser-like TLS impersonation.
+Most scraping stacks force an awkward binary choice:
+- **HTTP clients (`requests`, `httpx`, `curl_cffi`)** are tiny and fast, but cannot execute JavaScript or interact with a live DOM.
+- **Full browsers (`Playwright`, `Selenium`)** execute everything, but consume **400–800 MB RAM across 10+ processes** and ship **>500 MB Chromium binaries**.
 
-## ✨ Key Features
+**PhantomCurl** fills the middle ground: real browser TLS/HTTP2 impersonation via **`curl_cffi`** paired with a **sandboxed Deno (V8) subprocess (~65–125 MB RAM, 1 process)** and **Linkedom**, available in both **synchronous** and native **`asyncio`** APIs.
 
-- 🚀 **TLS impersonation:** `curl_cffi` browser profiles such as Chrome and Safari.
-- ⚡ **Sync & `asyncio` APIs:** use `PhantomClient`/`Page`/`Element` for synchronous scripts or `AsyncPhantomClient`/`AsyncPage`/`AsyncElement` with `asyncio.gather()` for concurrent HTTP requests and parallel Deno-backed tabs on a single event loop.
-- 🧠 **Sandboxed Deno (V8) JavaScript runtime:** runs classic scripts and **native V8 ES modules** in an isolated subprocess with zero filesystem/network/env permissions (`--no-prompt`, `globalThis.Deno` hidden) and typed JSON-RPC between Python and TypeScript bridges.
-- 📦 **Native ES modules via local proxy:** `<script type="module">` scripts execute natively in V8 (supporting live bindings, cycles, re-exports, async generators, `top-level await`, and dynamic `import()`) while all actual module HTTP fetches are routed through Python's `curl_cffi` session and `OriginPolicy` via `--allow-import=127.0.0.1:<port>` (without granting `--allow-net`).
-- 🏗️ **DOM interaction:** Linkedom supports selectors, attributes, clicks, text input, `document.write()`, and live DOM changes.
-- 🍪 **Shared session cookies:** requests, pages, `document.cookie`, and page `fetch()` use the same cookie jar.
-- 🌐 **Page fetch:** Promise-based `fetch()` supports common HTTP methods, request/response `Headers`, string-field `FormData`, `redirect` modes (`"follow"`, `"manual"`, `"error"`) with per-hop `OriginPolicy` enforcement and `response.redirected`, queued-request cancellation with `AbortController`, and an explicit cross-origin allowlist.
-- 📮 **Page XHR:** asynchronous `XMLHttpRequest` supports textual requests and responses, headers, redirects (`responseURL`), ready-state callbacks, load/error/abort handlers, and the same cross-origin policy as `fetch()`.
-- 💾 **Origin-scoped local storage:** `localStorage` persists across new pages for the same origin and is included in `StorageState` exports.
-- 🗃️ **Page-scoped session storage:** `sessionStorage` persists across navigations of one `Page`, but is isolated from other pages and exports.
-- 🔗 **Native & Baseline Web APIs:** `URL`, `URLSearchParams`, `Headers`, `FormData`, `AbortController`, `AbortSignal`, `performance` (with Navigation Timing `performance.measure()` support), `requestAnimationFrame`/`cancelAnimationFrame`, `requestIdleCallback`/`cancelIdleCallback`, `matchMedia`, `getComputedStyle`, `IntersectionObserver` (async viewport notifications), `ResizeObserver`, `KeyboardEvent`, `CSS.escape`, `DOMParser`, `XMLSerializer`, `MutationObserver`, `document.elementFromPoint()`, and baseline `Image` / `screen` / `navigator` / scroll globals.
-- 🧭 **SPA History API:** `history.pushState()`, `replaceState()`, `back()`, `forward()`, and `go()` update same-origin client-side routes without fetching a new document.
-- 🖱️ **DOM events, keyboard & forms:** Python can `click()`, `type()`, `press()` (e.g. `Enter`, `Escape`, `Control+A`), and `dispatch_event()`; registered JavaScript handlers run in the page context, and both submit buttons and `Enter` in inputs submit `GET` and `POST` (`urlencoded`, `multipart/form-data`, `text/plain`) forms.
-- ⏳ **Page tasks & waiting:** Promise microtasks and deterministic timers are drained by the page runtime; `page.wait_for_selector()` and `page.wait_for_function()` advance the event loop timer-by-timer without waiting for later unrelated timers, while `page.console_messages` captures page `console.*` output.
-- 📄 **Document lifecycle:** page scripts can use `document.readyState`, `DOMContentLoaded`, and `window.load`.
-- 🔁 **Retry policy:** retry transient network failures and selected HTTP status codes with exponential backoff.
-- 📦 **Portable session state:** export cookies and origin-scoped local storage to JSON and restore them in another client.
-- 🔒 **Execution limits:** each `DenoContext` enforces an execution `time_limit` and V8 `memory_limit` (`--max-old-space-size`).
+| Capability | `requests` / `curl_cffi` | **PhantomCurl** | Playwright / Selenium |
+| --- | :---: | :---: | :---: |
+| Browser TLS / HTTP2 fingerprint | `curl_cffi` only | ✅ `curl_cffi` | ✅ Real browser |
+| Executes classic JS & native V8 ES modules | ❌ | ✅ Deno V8 | ✅ Real browser |
+| Interactive DOM (`click`, `type`, `press`, forms) | ❌ | ✅ Linkedom | ✅ Real browser |
+| Native `asyncio` parallel tabs | HTTP only | ✅ `AsyncPage` | ✅ |
+| RAM per page / tab | ~15–30 MB | **~65–125 MB (1 proc)** | ~400–800 MB (10+ procs) |
+| Bundled binary size | ~10 MB | **~50 MB (`deno` wheel)** | >500 MB (Chromium) |
+| Full pixel layout / WebGL / CAPTCHA solving | ❌ | ❌ | ✅ |
 
-## Current limitations
+---
 
-- This is not a browser replacement. Layout/rendering, full stylesheet CSS cascade computation, CORS preflights, streaming fetch bodies, complete browser-fingerprint spoofing, and CAPTCHA solving are not implemented (`getComputedStyle` evaluates inline styles and tag defaults only).
-- `localStorage` supports `getItem()`, `setItem()`, `removeItem()`, `clear()`, `key()`, and `length`. It does not support named-property access such as `localStorage.theme`, `StorageEvent`, or synchronizing writes into pages that were already created.
-- `sessionStorage` has the same supported methods, but belongs to one `Page` and its origins. It survives `page.goto()` in that page, is isolated from other `Page` objects, and is not included in `StorageState`.
-- `Image` creates a detached `<img>` element, but it does not load, decode, or render image files and it does not dispatch image `load` or `error` events.
-- `history` stores JSON-serializable state only and its entries live only for the current document. It supports same-origin route updates and `popstate` from `back()`/`forward()`/`go()`, but not browser session history across documents, `go(0)` reloads, scroll restoration, or hash-change events.
-- The document lifecycle follows the supported script-loading model only: `readyState` changes from `loading` to `interactive` and `complete` while `DOMContentLoaded` and `load` are dispatched. Parser-blocking/deferred/async script distinctions, subresource loading, and load-event timing based on images or stylesheets are not modeled.
-- `fetch()` is same-origin by default. `OriginPolicy` can allow specific target origins or all HTTP(S) origins, but it is not browser CORS: PhantomCurl performs neither preflights nor `Access-Control-Allow-*` checks. Cross-origin requests still use the session's normal domain-based cookie jar; browser `credentials` modes are not implemented. Fetch supports string URLs, plain-object or `Headers` headers, string-field `FormData` serialized as `multipart/form-data`, and `redirect` modes (`"follow"`, `"manual"`, `"error"`) with per-hop `OriginPolicy` checks, HTTP 301/302/303 vs 307/308 method/body rules, cross-origin `Authorization` stripping, and a 20-redirect limit. Responses expose `redirected` and a `Headers` snapshot while hiding `Set-Cookie`; `Request` inputs are not implemented yet. `AbortController` can cancel a queued fetch before Python begins its HTTP request, but cannot interrupt an already running blocking request.
-- `XMLHttpRequest` supports asynchronous text requests only: `open()`, `setRequestHeader()`, `send()`, `abort()`, response-header getters, redirect following (`responseURL`), ready states, and the `onreadystatechange`, `onload`, `onerror`, and `onabort` properties. It uses the same URL validation and `OriginPolicy` as `fetch()`. Synchronous XHR, `addEventListener()`, upload progress, binary/document response types, timeouts, credentials modes, and interrupting an already running request are unsupported.
-- ES modules execute natively in Deno (V8) through a page-scoped local loopback `ModuleProxyServer` (`127.0.0.1:<port>`), reconfigured on each navigation while Deno resets to a fresh Web Worker isolate. Same-origin and explicitly allowed cross-origin modules are fetched via Python's `NetworkSession` (`curl_cffi`) with `OriginPolicy` checks and without following redirects; modules importing explicit absolute third-party URLs directly inside source files remain restricted by Deno's `--allow-import` boundary.
-- Event listeners run synchronously when JavaScript or `Element` triggers an event. `Element.click()`, `type()`, and `dispatch_event()` automatically drain queued fetches, Promise jobs, and zero-delay timers. Supported scripts inserted during that work are then discovered and executed. Call `page.wait_for_selector()`, `page.wait_for_function()`, or `page.run_event_loop(timeout)` for timers scheduled in the future; queued `location.href`, `location.assign()`, and `location.replace()` navigations are followed automatically once the current page operation finishes. `Element.click()` follows a normal `<a href>` or supported `GET`/`POST` form (`application/x-www-form-urlencoded`, `multipart/form-data`, `text/plain`) unless an event handler cancels it. File inputs, HTML constraint validation, multiple-select controls, programmatic `form.submit()`, download links, and links targeting another context remain unsupported.
+## Benchmarks
 
-## ⚡ Quick Start
+Local reproducible run of **`python benchmarks/compare.py`** (12 JS-rendered pages, each executing inline JS + `fetch('/api/items')` + rendering 20 DOM cards = **240 cards total**, Windows 10, Python 3.12):
+
+| Engine | Total (12 pages) | Avg / page | JS Cards Rendered | RAM / tab | Subprocesses |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `curl_cffi` (HTTP only) | `0.01s` | `0.4 ms` | `0 / 240` ❌ | — | `0` |
+| **PhantomCurl Sync** (1 warm `Page`) | **`1.78s`** | **`148.4 ms`** | **`240 / 240` ✅** | **`69.1 MB`** | **`1`** |
+| **PhantomCurl Async** (4 warm `AsyncPage` tabs) | **`0.80s`** | **`66.3 ms`** | **`240 / 240` ✅** | **`64.1 MB`** | **`4`** |
+
+> Warm isolate reuse: first page cold Deno startup took **358 ms**; subsequent navigations on the same `Page` swapped to a pre-warmed V8 Web Worker in **118 ms avg** (including HTTP + `fetch()` + DOM parsing).
+
+---
+
+## Installation
+
+Install from PyPI — the `deno` package bundles the Deno 2.x binary for Linux, macOS, and Windows automatically (Python **3.10+**):
+
+```bash
+pip install phantom-curl
+```
+
+---
+
+## Quick Start
+
+### Async (`asyncio` — Parallel JS Tabs)
+
+```python
+import asyncio
+from phantom_curl import AsyncPhantomClient, OriginPolicy, StealthConfig
+
+async def main() -> None:
+    async with AsyncPhantomClient(
+        StealthConfig(impersonate="chrome"),
+        origin_policy=OriginPolicy(allow_all_origins=True),
+    ) as client:
+        page1, page2 = client.new_page(), client.new_page()
+        await asyncio.gather(
+            page1.goto("https://quotes.toscrape.com/js/"),
+            page2.goto("https://svelte.dev/"),
+        )
+        print(await page1.title(), "|", await page2.title())
+
+asyncio.run(main())
+```
+
+### Sync (`PhantomClient` + `Page` + `Element`)
 
 ```python
 from phantom_curl import OriginPolicy, PhantomClient, RetryConfig, StealthConfig
@@ -63,82 +99,81 @@ with PhantomClient(
     retry_config=RetryConfig(max_attempts=3, backoff_factor=0.2),
     origin_policy=OriginPolicy(allowed_origins={"https://api.example.com"}),
 ) as client:
-    # Make a regular HTTP request
-    response = client.get("https://example.com")
-    print(response.status_code)
+    with client.new_page() as page:
+        page.goto("https://quotes.toscrape.com/js/")
 
-    # Create a virtual page with the same network session and cookies.
-    page = client.new_page("https://example.com")
-    heading = page.query_selector("h1")
-    print(heading.text if heading else "No heading")
+        quotes = [el.text for el in page.query_selector_all(".quote .text")]
+        print(f"Extracted {len(quotes)} JS-rendered quotes")
 
-    # localStorage changes share the same origin-scoped session state.
-    page.eval("localStorage.setItem('visited', 'yes')")
-
-    # Persist cookies and localStorage; writing the JSON is the application's job.
-    state_json = client.export_storage_state().to_json()
+        # Export cookies (including HttpOnly) + origin-scoped localStorage as JSON
+        state_json = client.export_storage_state().to_json()
 ```
 
-### Async Quick Start (`asyncio`)
+---
 
-```python
-import asyncio
-from phantom_curl import AsyncPhantomClient, StealthConfig
+## Key Features
 
-async def main() -> None:
-    async with AsyncPhantomClient(StealthConfig(impersonate="chrome")) as client:
-        # Run multiple JS-enabled tabs concurrently on a single event loop.
-        page1, page2 = client.new_page(), client.new_page()
-        await asyncio.gather(
-            page1.goto("https://example.com"),
-            page2.goto("https://httpbin.org/html"),
-        )
-        print(await page1.title(), await page2.title())
+- **TLS Impersonation & Session Portability:** `curl_cffi` browser profiles (`chrome`, `safari`), exponential-backoff `RetryConfig` (with `Retry-After` and race-free per-request overrides), HTTP/SOCKS proxies, shared `HttpOnly`-aware cookie jar, and JSON `StorageState` export/import.
+- **Full `asyncio` Architecture:** `AsyncPhantomClient`, `AsyncPage`, and `AsyncElement` powered by `curl_cffi.requests.AsyncSession`, `asyncio.create_subprocess_exec` (zero blocking OS threads), concurrent in-page `fetch()` batches via `asyncio.gather()`, and a threadless `asyncio.start_server` module proxy.
+- **Hardened Deno (V8) Sandbox:** Runs with `--no-prompt`, `--no-lock`, scoped `--allow-read`, V8 `--max-old-space-size`, **no `--allow-net`**, and `globalThis.Deno` deleted inside each Web Worker. Reuses one Deno supervisor across navigations via warm V8 Worker swaps.
+- **Native V8 ES Modules & Import Maps:** Supports `<script defer>`, classic inline/external scripts, native V8 `<script type="module">` (live bindings, cycles, `top-level await`, dynamic `import()`), and `<script type="importmap">` — all routed through `curl_cffi` and `OriginPolicy`.
+- **Interactive DOM, Keyboard & Forms:** `click()`, `type()`, `press("Enter" | "Control+A" | ...)`, `dispatch_event()`, `GET`/`POST` form submission (`urlencoded`, `multipart/form-data`, `text/plain`), `form.submit()`/`requestSubmit()`, inline `onclick`/`onsubmit`, and `StaleElementError` protection.
+- **Modern Web APIs & Debugging:** `fetch(url | URL | Request)` + `FormData(form)` + `arrayBuffer()`/`blob()` + RFC 9110 per-hop redirects + `AbortController`, `XMLHttpRequest`, live `IntersectionObserver`, `MutationObserver`, `requestAnimationFrame`/`requestIdleCallback`, `history` SPA routing, `wait_for_selector()`, `wait_for_function()`, `console_messages`, and `save_html(inject_base=True)`.
 
-asyncio.run(main())
+---
+
+## Examples
+
+Ready-to-run scripts live in [`examples/`](https://github.com/Vislyy/phantom-curl/tree/main/examples):
+
+| Script | What it demonstrates |
+| --- | --- |
+| [`01_http_and_retries.py`](https://github.com/Vislyy/phantom-curl/blob/main/examples/01_http_and_retries.py) | TLS impersonation, retries, per-request overrides, and shared session cookies |
+| [`02_js_page_scraping.py`](https://github.com/Vislyy/phantom-curl/blob/main/examples/02_js_page_scraping.py) | Scraping a JS-rendered page with `Page`, `query_selector_all`, and console/error inspection |
+| [`03_async_parallel_tabs.py`](https://github.com/Vislyy/phantom-curl/blob/main/examples/03_async_parallel_tabs.py) | High-throughput `asyncio.Queue` worker pool reusing warm `AsyncPage` tabs |
+| [`04_forms_keyboard_and_storage.py`](https://github.com/Vislyy/phantom-curl/blob/main/examples/04_forms_keyboard_and_storage.py) | `type()`, `press("Enter")`, `wait_for_selector()`, and `StorageState` JSON export/restore |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Py["Python App<br/>PhantomClient / AsyncPhantomClient"]
+    Net["Network Layer<br/>curl_cffi (TLS + Cookies + Retries)"]
+    Page["Page & Bridge Layer<br/>HTML, Scripts, Timers, Forms, Storage"]
+    Deno["Sandboxed Deno (V8) Subprocess<br/>Warm Web Worker + Linkedom DOM"]
+
+    Py --> Net
+    Py --> Page
+    Page <-->|"JSON-RPC over stdin/stdout"| Deno
+    Deno -.->|"fetch() / XHR / ES-module proxy (127.0.0.1)"| Net
 ```
 
-## 📦 Installation
+Explore the full documentation at **[https://vislyy.github.io/phantom-curl/](https://vislyy.github.io/phantom-curl/)**:
+- [Getting Started](https://vislyy.github.io/phantom-curl/getting-started/) · [Synchronous Guide](https://vislyy.github.io/phantom-curl/guides/sync/) · [Asynchronous Guide](https://vislyy.github.io/phantom-curl/async-guide/)
+- [Browser & Web APIs Matrix](https://vislyy.github.io/phantom-curl/browser-apis/) · [API Reference](https://vislyy.github.io/phantom-curl/api-reference/) · [System Architecture](https://vislyy.github.io/phantom-curl/architecture/) · [Troubleshooting](https://vislyy.github.io/phantom-curl/troubleshooting/)
 
-Install from PyPI (the `deno` PyPI package bundles the Deno binary automatically):
+---
 
-```bash
-pip install phantom-curl
-```
+## Honest Scope & Limitations
 
-Or install the latest development version directly from GitHub:
+PhantomCurl is currently in **Alpha (`0.4.x`)** and deliberately targets a fast, documented browser subset rather than full Chromium parity:
+- **No visual layout or pixel rendering** (`getComputedStyle` evaluates inline styles and tag defaults only; no screenshots).
+- **No Shadow DOM, `WebSocket`, or streaming `fetch()` bodies** yet.
+- **No CAPTCHA solving or GPU/Canvas anti-bot bypass** (e.g. Cloudflare Turnstile, DataDome).
+- **No browser CORS preflights** — `OriginPolicy` acts as an application-controlled allowlist instead.
 
-```bash
-pip install "git+https://github.com/Vislyy/phantom-curl.git"
-```
+See the exact per-API matrix in [Browser & Web APIs](https://vislyy.github.io/phantom-curl/browser-apis/).
 
-## 🏗️ Architecture
+---
 
-PhantomCurl currently consists of three implemented layers, each available in both synchronous and native `asyncio` variants sharing Sans-I/O protocol helpers:
-1. **Network Layer:** `NetworkSession` / `AsyncNetworkSession` over `curl_cffi` to execute requests with the required TLS fingerprint and shared cookie/storage state.
-2. **Environment Layer:** `DenoContext` / `AsyncDenoContext` running a sandboxed **Deno** subprocess + **Linkedom** DOM paired with modular TypeScript bridges (`phantom_curl/engine/deno_runtime/`) accessed over newline-delimited JSON-RPC (`eval`, `initDOM`, `call`, `reset`).
-3. **Page & Bridge Layer:** `Page`/`Element` and `AsyncPage`/`AsyncElement` orchestrating HTML loading, classic scripts, native V8 ES modules (`ModuleProxyServer` / `AsyncModuleProxyServer`), `fetch()`/`XHR`, cookies, storage, timers, and snapshots through the shared network session.
+## Contributing & License
 
-## 📚 Documentation
+Contributions, bug reports, and ideas are very welcome — see [CONTRIBUTING.md](https://github.com/Vislyy/phantom-curl/blob/main/CONTRIBUTING.md) and the [Learning Path](https://vislyy.github.io/phantom-curl/learning-path/).
 
-Full documentation site: **[https://vislyy.github.io/phantom-curl/](https://vislyy.github.io/phantom-curl/)**
+Licensed under the **MIT License** — see [LICENSE](https://github.com/Vislyy/phantom-curl/blob/main/LICENSE).
 
-- [Getting Started](https://github.com/Vislyy/phantom-curl/blob/main/docs/getting-started.md) — installation and core configuration models.
-- [Synchronous Guide](https://github.com/Vislyy/phantom-curl/blob/main/docs/guides/sync.md) — `PhantomClient`, `Page`, `Element`, forms, `press()`, and waiting helpers.
-- [Async Usage Guide](https://github.com/Vislyy/phantom-curl/blob/main/docs/async-guide.md) — parallel requests, `asyncio.Semaphore` tab pools, warm page reuse, and `StorageState`.
-- [Browser & Web APIs](https://github.com/Vislyy/phantom-curl/blob/main/docs/browser-apis.md) — exact compatibility matrix and Deno sandbox guarantees.
-- [API Reference](https://github.com/Vislyy/phantom-curl/blob/main/docs/api-reference.md) — full sync & async reference, models, and exceptions.
-- [Architecture](https://github.com/Vislyy/phantom-curl/blob/main/docs/architecture.md) — Deno V8 sandbox, IPC, ES-module proxy, and Sans-I/O internals.
-- [Troubleshooting & FAQ](https://github.com/Vislyy/phantom-curl/blob/main/docs/troubleshooting.md) — common errors, `OriginPolicy`, Windows event loop, and RAM tuning.
-
-## Learning path
-
-Want to contribute features yourself? Start with the [learning path](https://github.com/Vislyy/phantom-curl/blob/main/docs/learning-path.md): it gives scoped exercises, research topics, and testable completion criteria without handing you the implementation.
-
-## 🤝 Contributing
-
-We are open to suggestions! Read [CONTRIBUTING.md](https://github.com/Vislyy/phantom-curl/blob/main/CONTRIBUTING.md) to get started.
-
-## 📜 License
-
-This project is licensed under the MIT License - see the [LICENSE](https://github.com/Vislyy/phantom-curl/blob/main/LICENSE) file for details.
+<div align="center">
+  <sub>If you find PhantomCurl useful, consider giving it a ⭐ on GitHub!</sub>
+</div>
