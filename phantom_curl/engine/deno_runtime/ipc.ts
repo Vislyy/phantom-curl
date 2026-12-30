@@ -17,11 +17,13 @@ import {
   hasDocument,
   initDOM,
   installBrowserEnvironment,
+  isExecutingClassicScript,
   querySelectorAllHandles,
   querySelectorHandle,
   serializeDocument,
   setCurrentScript,
 } from "./dom.ts";
+import { evalClassicScript } from "./script_scope.ts";
 import {
   clickElement,
   dispatchElementEvent,
@@ -249,7 +251,9 @@ export function handleRequest(request: Request): Promise<Response> | Response {
 
 function handleEval(request: EvalRequest): ResultResponse | ErrorResponse {
   try {
-    const result = (0, eval)(request.code);
+    const result = isExecutingClassicScript()
+      ? evalClassicScript(request.code)
+      : (0, eval)(request.code);
     return {
       type: "result",
       value: serializeValue(result),

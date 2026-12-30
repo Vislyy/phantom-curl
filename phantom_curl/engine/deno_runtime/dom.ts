@@ -9,6 +9,7 @@
 // @ts-ignore
 import { parseHTML } from "linkedom";
 import { installBrowserApis, installDomGlobals, resetScrollPosition } from "./browser_apis.ts";
+import { evalClassicScript } from "./script_scope.ts";
 
 interface ScriptNode {
   getAttribute(name: string): string | null;
@@ -77,24 +78,77 @@ const phantomGlobal = globalThis as unknown as PhantomGlobal;
 let elementRegistry: Record<string, unknown> = Object.create(null);
 let idCounter = 0;
 let scriptsWeakMap = new WeakMap<object, string>();
+let executedInlineScripts = new WeakSet<object>();
 let currentScriptNode: ScriptNode | null = null;
+let currentScriptIsClassic = false;
+
+// Capture native worker EventTarget methods once so `unhandledrejection` stays
+// wired to Deno's WorkerGlobalScope while window/DOM events target `window`.
+const nativeGlobalAddEventListener = globalThis.addEventListener.bind(globalThis);
+const nativeGlobalRemoveEventListener = globalThis.removeEventListener.bind(globalThis);
+const nativeGlobalDispatchEvent = globalThis.dispatchEvent.bind(globalThis);
+
+const CLASSIC_SCRIPT_MIME_TYPES = new Set([
+  "",
+  "text/javascript",
+  "application/javascript",
+  "text/ecmascript",
+  "application/ecmascript",
+  "application/x-javascript",
+  "text/x-javascript",
+  "text/javascript1.0",
+  "text/javascript1.1",
+  "text/javascript1.2",
+  "text/javascript1.3",
+  "text/javascript1.4",
+  "text/javascript1.5",
+  "text/jscript",
+  "text/livescript",
+]);
 
 const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const WINDOW_SELF_ALIASES = new Set<PropertyKey>([
+  "window",
+  "self",
+  "top",
+  "parent",
+  "frames",
+]);
+
+const WINDOW_PROTECTED_SET_KEYS = new Set<PropertyKey>([
+  "window",
+  "self",
+  "top",
+  "parent",
+  "frames",
+  "document",
+  "globalThis",
+]);
+
 const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "location",
+  "history",
   "navigator",
   "localStorage",
   "sessionStorage",
   "screen",
+  "visualViewport",
   "innerWidth",
   "innerHeight",
   "outerWidth",
   "outerHeight",
   "devicePixelRatio",
   "Image",
+  "fetch",
+  "XMLHttpRequest",
+  "setTimeout",
+  "setInterval",
+  "clearTimeout",
+  "clearInterval",
+  "queueMicrotask",
   "requestAnimationFrame",
   "cancelAnimationFrame",
   "requestIdleCallback",
@@ -103,7 +157,33 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "getComputedStyle",
   "IntersectionObserver",
   "ResizeObserver",
+  "PerformanceObserver",
+  "BroadcastChannel",
+  "CSSStyleSheet",
+  "DOMRect",
+  "DOMRectReadOnly",
+  "Event",
+  "CustomEvent",
+  "UIEvent",
+  "MouseEvent",
+  "PointerEvent",
   "KeyboardEvent",
+  "FocusEvent",
+  "InputEvent",
+  "HashChangeEvent",
+  "PopStateEvent",
+  "PageTransitionEvent",
+  "StorageEvent",
+  "MessageEvent",
+  "ErrorEvent",
+  "PromiseRejectionEvent",
+  "SubmitEvent",
+  "WheelEvent",
+  "AnimationEvent",
+  "TransitionEvent",
+  "ClipboardEvent",
+  "DragEvent",
+  "TouchEvent",
   "customElements",
   "MediaStream",
   "Audio",
@@ -111,6 +191,10 @@ const WINDOW_GLOBAL_OVERRIDES = new Set<PropertyKey>([
   "XMLSerializer",
   "CSS",
   "NodeFilter",
+  "performance",
+  "crypto",
+  "console",
+  "postMessage",
   "scrollTo",
   "scroll",
   "scrollBy",
@@ -202,6 +286,7 @@ export function setCurrentScript(nodeId: string | null, isClassic: boolean): voi
   const doc = phantomGlobal.document;
   if (nodeId === null) {
     currentScriptNode = null;
+    currentScriptIsClassic = false;
     if (doc) {
       doc.currentScript = null;
     }
@@ -210,8 +295,214 @@ export function setCurrentScript(nodeId: string | null, isClassic: boolean): voi
 
   const node = getElementByHandle(nodeId) as ScriptNode | null;
   currentScriptNode = node;
+  currentScriptIsClassic = isClassic;
   if (doc) {
     doc.currentScript = isClassic ? node : null;
+  }
+}
+
+export function isExecutingClassicScript(): boolean {
+  return currentScriptIsClassic;
+}
+
+interface DynamicScriptCandidate {
+  nodeType?: number;
+  tagName?: string;
+  isConnected?: boolean;
+  textContent?: string | null;
+  hasAttribute?(name: string): boolean;
+  getAttribute?(name: string): string | null;
+  querySelectorAll?(selector: string): Iterable<unknown>;
+  parentNode?: unknown;
+}
+
+function isNodeConnectedToDocument(node: unknown, doc: PhantomDocument): boolean {
+  if (!node || typeof node !== "object") {
+    return false;
+  }
+  const candidate = node as DynamicScriptCandidate;
+  if (candidate.isConnected === true) {
+    return true;
+  }
+  let cur: unknown = node;
+  let hops = 0;
+  while (cur && typeof cur === "object" && hops < 512) {
+    if (cur === doc || cur === doc.documentElement || cur === doc.body) {
+      return true;
+    }
+    cur = (cur as DynamicScriptCandidate).parentNode;
+    hops++;
+  }
+  return false;
+}
+
+function runInlineClassicScriptNode(node: unknown, doc: PhantomDocument): void {
+  if (!node || typeof node !== "object") {
+    return;
+  }
+  const candidate = node as DynamicScriptCandidate;
+  if (String(candidate.tagName ?? "").toUpperCase() !== "SCRIPT") {
+    return;
+  }
+  if (executedInlineScripts.has(node)) {
+    return;
+  }
+  if (typeof candidate.hasAttribute === "function" && candidate.hasAttribute("src")) {
+    const rawSrc = (candidate.getAttribute?.("src") ?? "").trim();
+    if (rawSrc) {
+      return;
+    }
+  }
+  const codeType = String(candidate.getAttribute?.("type") ?? "").trim().toLowerCase();
+  if (!CLASSIC_SCRIPT_MIME_TYPES.has(codeType)) {
+    return;
+  }
+  const code = candidate.textContent ?? "";
+  if (!code.trim()) {
+    return;
+  }
+
+  executedInlineScripts.add(node);
+  const prevNode = currentScriptNode;
+  const prevClassic = currentScriptIsClassic;
+  const prevDocCurrentScript = doc.currentScript;
+  currentScriptNode = node as ScriptNode;
+  currentScriptIsClassic = true;
+  doc.currentScript = node;
+
+  try {
+    evalClassicScript(code);
+  } catch (error) {
+    const err = error instanceof Error ? error : new Error(String(error));
+    console.error("Dynamic inline script error:", err);
+    try {
+      const g = globalThis as Record<string, unknown>;
+      const win = g.window as { dispatchEvent?: (e: Event) => boolean } | undefined;
+      const ErrorEventCtor = g.ErrorEvent as
+        | (new (type: string, init?: { message?: string; error?: unknown }) => Event)
+        | undefined;
+      if (win?.dispatchEvent && typeof ErrorEventCtor === "function") {
+        win.dispatchEvent(new ErrorEventCtor("error", { message: err.message, error: err }));
+      }
+    } catch {
+      // Ignore secondary error-event failures.
+    }
+  } finally {
+    currentScriptNode = prevNode;
+    currentScriptIsClassic = prevClassic;
+    doc.currentScript = prevDocCurrentScript;
+  }
+}
+
+function maybeExecuteInsertedInlineScripts(inserted: unknown, parent: unknown, doc: PhantomDocument): void {
+  if (!inserted || typeof inserted !== "object") {
+    return;
+  }
+  if (!isNodeConnectedToDocument(parent, doc)) {
+    return;
+  }
+  const candidate = inserted as DynamicScriptCandidate;
+  if (candidate.nodeType === 1 && String(candidate.tagName ?? "").toUpperCase() === "SCRIPT") {
+    runInlineClassicScriptNode(inserted, doc);
+    return;
+  }
+  if (typeof candidate.querySelectorAll === "function") {
+    for (const script of candidate.querySelectorAll("script")) {
+      runInlineClassicScriptNode(script, doc);
+    }
+  }
+}
+
+function installDynamicInlineScriptHook(rawWindow: Record<string, unknown>, doc: PhantomDocument): void {
+  const seenProtos = new Set<object>();
+  const ctors = [rawWindow.Node, rawWindow.Element, rawWindow.HTMLElement];
+  const singleChildMethods = ["appendChild", "insertBefore", "replaceChild"] as const;
+  const multiNodeMethods = ["append", "prepend", "after", "before"] as const;
+
+  for (const ctor of ctors) {
+    let proto = (ctor as { prototype?: object } | undefined)?.prototype;
+    while (proto && proto !== Object.prototype && !seenProtos.has(proto)) {
+      seenProtos.add(proto);
+      const record = proto as Record<string, unknown>;
+
+      for (const method of singleChildMethods) {
+        if (!Object.prototype.hasOwnProperty.call(proto, method)) {
+          continue;
+        }
+        const orig = record[method];
+        if (typeof orig !== "function" || (orig as { __phantomScriptPatched?: boolean }).__phantomScriptPatched) {
+          continue;
+        }
+        const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+          const inserted = args[0];
+          // For DocumentFragment, children move out of the fragment during insertion,
+          // so snapshot any inline script nodes beforehand.
+          const fragScripts =
+            inserted &&
+              typeof inserted === "object" &&
+              (inserted as DynamicScriptCandidate).nodeType === 11 &&
+              typeof (inserted as DynamicScriptCandidate).querySelectorAll === "function"
+              ? Array.from((inserted as DynamicScriptCandidate).querySelectorAll!("script"))
+              : null;
+          const result = (orig as (...a: unknown[]) => unknown).apply(this, args);
+          if (fragScripts) {
+            if (isNodeConnectedToDocument(this, doc)) {
+              for (const script of fragScripts) {
+                runInlineClassicScriptNode(script, doc);
+              }
+            }
+          } else {
+            maybeExecuteInsertedInlineScripts(inserted, this, doc);
+          }
+          return result;
+        };
+        (wrapped as { __phantomScriptPatched?: boolean }).__phantomScriptPatched = true;
+        record[method] = wrapped;
+      }
+
+      for (const method of multiNodeMethods) {
+        if (!Object.prototype.hasOwnProperty.call(proto, method)) {
+          continue;
+        }
+        const orig = record[method];
+        if (typeof orig !== "function" || (orig as { __phantomScriptPatched?: boolean }).__phantomScriptPatched) {
+          continue;
+        }
+        const wrapped = function (this: unknown, ...args: unknown[]): unknown {
+          const parentTarget = (method === "after" || method === "before")
+            ? (this as DynamicScriptCandidate | null)?.parentNode
+            : this;
+          const result = (orig as (...a: unknown[]) => unknown).apply(this, args);
+          for (const arg of args) {
+            maybeExecuteInsertedInlineScripts(arg, parentTarget, doc);
+          }
+          return result;
+        };
+        (wrapped as { __phantomScriptPatched?: boolean }).__phantomScriptPatched = true;
+        record[method] = wrapped;
+      }
+
+      if (
+        Object.prototype.hasOwnProperty.call(proto, "insertAdjacentElement") &&
+        typeof record.insertAdjacentElement === "function" &&
+        !(record.insertAdjacentElement as { __phantomScriptPatched?: boolean }).__phantomScriptPatched
+      ) {
+        const orig = record.insertAdjacentElement as (position: string, elem: unknown) => unknown;
+        const wrapped = function (this: unknown, position: string, elem: unknown): unknown {
+          const result = orig.call(this, position, elem);
+          const pos = String(position ?? "").toLowerCase();
+          const parentTarget = (pos === "beforebegin" || pos === "afterend")
+            ? (this as DynamicScriptCandidate | null)?.parentNode
+            : this;
+          maybeExecuteInsertedInlineScripts(elem, parentTarget, doc);
+          return result;
+        };
+        (wrapped as { __phantomScriptPatched?: boolean }).__phantomScriptPatched = true;
+        record.insertAdjacentElement = wrapped;
+      }
+
+      proto = Object.getPrototypeOf(proto);
+    }
   }
 }
 
@@ -249,15 +540,111 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   const document = parsed.document as unknown as PhantomDocument;
   const rawWindow = parsed.window as unknown as Record<string, unknown>;
 
+  const rawAddEventListener = typeof rawWindow.addEventListener === "function"
+    ? (rawWindow.addEventListener as (...args: unknown[]) => unknown).bind(rawWindow)
+    : null;
+  const rawRemoveEventListener = typeof rawWindow.removeEventListener === "function"
+    ? (rawWindow.removeEventListener as (...args: unknown[]) => unknown).bind(rawWindow)
+    : null;
+  const rawDispatchEvent = typeof rawWindow.dispatchEvent === "function"
+    ? (rawWindow.dispatchEvent as (...args: unknown[]) => unknown).bind(rawWindow)
+    : null;
+
+  const windowAddEventListener = (type: string, listener: unknown, options?: unknown): void => {
+    if (type === "unhandledrejection") {
+      nativeGlobalAddEventListener(type, listener as EventListenerOrEventListenerObject, options as AddEventListenerOptions);
+      return;
+    }
+    rawAddEventListener?.(type, listener, options);
+  };
+  const windowRemoveEventListener = (type: string, listener: unknown, options?: unknown): void => {
+    if (type === "unhandledrejection") {
+      nativeGlobalRemoveEventListener(type, listener as EventListenerOrEventListenerObject, options as EventListenerOptions);
+      return;
+    }
+    rawRemoveEventListener?.(type, listener, options);
+  };
+  const windowDispatchEvent = (event: Event): boolean => {
+    if (event && event.type === "unhandledrejection") {
+      return nativeGlobalDispatchEvent(event);
+    }
+    return rawDispatchEvent ? Boolean(rawDispatchEvent(event)) : false;
+  };
+
   const windowProxy: Record<string, unknown> = new Proxy(rawWindow, {
     get(target, prop, receiver) {
-      if (prop === "window" || prop === "self") {
+      if (WINDOW_SELF_ALIASES.has(prop)) {
         return windowProxy;
+      }
+      if (prop === "globalThis") {
+        return globalThis;
+      }
+      if (prop === "addEventListener") {
+        return windowAddEventListener;
+      }
+      if (prop === "removeEventListener") {
+        return windowRemoveEventListener;
+      }
+      if (prop === "dispatchEvent") {
+        return windowDispatchEvent;
       }
       if (WINDOW_GLOBAL_OVERRIDES.has(prop)) {
         return (globalThis as Record<PropertyKey, unknown>)[prop];
       }
+      if (Object.prototype.hasOwnProperty.call(target, prop)) {
+        const ownVal = Reflect.get(target, prop, target);
+        if (ownVal !== undefined) {
+          return ownVal;
+        }
+      }
+      if (prop in globalThis) {
+        return (globalThis as Record<PropertyKey, unknown>)[prop];
+      }
       return Reflect.get(target, prop, receiver);
+    },
+    set(target, prop, value) {
+      if (prop === "location") {
+        const loc = (globalThis as Record<string, unknown>).location as { href?: string } | undefined;
+        if (loc) {
+          loc.href = String(value);
+        }
+        return true;
+      }
+      if (WINDOW_PROTECTED_SET_KEYS.has(prop)) {
+        return true;
+      }
+      Reflect.set(target, prop, value, target);
+      try {
+        const desc = Object.getOwnPropertyDescriptor(globalThis, prop);
+        if (!desc || desc.writable || desc.set) {
+          (globalThis as Record<PropertyKey, unknown>)[prop] = value;
+        } else if (desc.configurable) {
+          Object.defineProperty(globalThis, prop, {
+            value,
+            writable: true,
+            configurable: true,
+            enumerable: true,
+          });
+        }
+      } catch {
+        // Ignore non-writable host properties.
+      }
+      return true;
+    },
+    has(target, prop) {
+      return WINDOW_SELF_ALIASES.has(prop) || Reflect.has(target, prop) || prop in globalThis;
+    },
+    deleteProperty(target, prop) {
+      if (WINDOW_PROTECTED_SET_KEYS.has(prop)) {
+        return false;
+      }
+      const deletedTarget = Reflect.deleteProperty(target, prop);
+      try {
+        Reflect.deleteProperty(globalThis, prop);
+      } catch {
+        // Ignore non-configurable host globals.
+      }
+      return deletedTarget;
     },
   });
 
@@ -266,15 +653,44 @@ export function initDOM(html: string, url: string, referrer?: string | null): vo
   resetScrollPosition();
   installDomGlobals(rawWindow);
 
+  // Route bare `addEventListener` / `removeEventListener` / `dispatchEvent` to window.
+  Object.defineProperty(globalThis, "addEventListener", {
+    value: windowAddEventListener,
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "removeEventListener", {
+    value: windowRemoveEventListener,
+    writable: true,
+    configurable: true,
+  });
+  Object.defineProperty(globalThis, "dispatchEvent", {
+    value: windowDispatchEvent,
+    writable: true,
+    configurable: true,
+  });
+
   elementRegistry = Object.create(null);
   idCounter = 0;
   scriptsWeakMap = new WeakMap<object, string>();
+  executedInlineScripts = new WeakSet<object>();
   currentScriptNode = null;
+  currentScriptIsClassic = false;
 
-  Object.defineProperty(globalThis, "self", {
+  for (const alias of ["self", "top", "parent", "frames"] as const) {
+    Object.defineProperty(globalThis, alias, {
+      get: () => windowProxy,
+      configurable: true,
+    });
+  }
+
+  Object.defineProperty(document, "defaultView", {
     get: () => windowProxy,
     configurable: true,
+    enumerable: true,
   });
+
+  installDynamicInlineScriptHook(rawWindow, document);
 
   if (!document.URL) {
     document.URL = url;
@@ -379,6 +795,9 @@ export function getDocumentScripts(): ScriptEntry[] {
   const out: ScriptEntry[] = [];
   const nodes = Array.from(doc.querySelectorAll("script")) as ScriptNode[];
   for (const script of nodes) {
+    if (executedInlineScripts.has(script as unknown as object)) {
+      continue;
+    }
     const codeType = (script.getAttribute("type") || "").trim().toLowerCase();
     const rawSrc = script.hasAttribute("src") ? (script.getAttribute("src") || "").trim() : "";
     const textContent = script.textContent || "";
