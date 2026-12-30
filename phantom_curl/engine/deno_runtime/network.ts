@@ -29,9 +29,12 @@ interface FetchResponseFacade {
   ok: boolean;
   status: number;
   statusText: string;
+  type: string;
   url: string;
   redirected: boolean;
   headers: Headers;
+  body: ReadableStream<Uint8Array> | null;
+  bodyUsed: boolean;
   text: () => Promise<string>;
   json: () => Promise<unknown>;
   arrayBuffer: () => Promise<ArrayBuffer>;
@@ -51,9 +54,33 @@ interface XhrEvent {
   type: string;
   target: PhantomXMLHttpRequest;
   currentTarget: PhantomXMLHttpRequest;
+  lengthComputable?: boolean;
+  loaded?: number;
+  total?: number;
 }
 
 type XhrEventHandler = ((this: PhantomXMLHttpRequest, event: XhrEvent) => void) | null;
+type XhrEventListener = ((event: XhrEvent) => void) | { handleEvent(event: XhrEvent): void };
+
+interface XhrListenerRecord {
+  listener: XhrEventListener;
+  once: boolean;
+}
+
+class PhantomXMLHttpRequestUpload {
+  onprogress: ((event: unknown) => void) | null = null;
+  onload: ((event: unknown) => void) | null = null;
+  onerror: ((event: unknown) => void) | null = null;
+  onabort: ((event: unknown) => void) | null = null;
+  onloadstart: ((event: unknown) => void) | null = null;
+  onloadend: ((event: unknown) => void) | null = null;
+  ontimeout: ((event: unknown) => void) | null = null;
+  addEventListener(_type: string, _listener: unknown, _options?: unknown): void {}
+  removeEventListener(_type: string, _listener: unknown, _options?: unknown): void {}
+  dispatchEvent(_event: unknown): boolean {
+    return true;
+  }
+}
 
 // --- Fetch state ---
 let pendingFetches: QueuedRequest[] = [];
@@ -292,28 +319,57 @@ export function completeFetch(id: number, result: CompletedNetworkResult): void 
   const buildResponse = (): FetchResponseFacade => {
     const responseHeaders = new Headers(result.headers ?? {});
     const contentType = responseHeaders.get("content-type") ?? "";
-    const encodeBytes = (): Uint8Array => new TextEncoder().encode(body);
+    const encodeBytes = (): Uint8Array<ArrayBuffer> => new TextEncoder().encode(body);
+    let used = false;
+    const markUsed = (): void => {
+      used = true;
+    };
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const bytes = encodeBytes();
+        if (bytes.byteLength > 0) {
+          controller.enqueue(bytes);
+        }
+        controller.close();
+      },
+    });
     return {
       ok: Boolean(result.ok),
       status: result.status ?? 0,
-      statusText: "",
+      statusText: (result.status ?? 0) === 200 ? "OK" : "",
+      type: "basic",
       url: result.url ?? "",
       redirected: Boolean(result.redirected),
       headers: responseHeaders,
-      text: () => Promise.resolve(body),
+      body: stream,
+      get bodyUsed(): boolean {
+        return used;
+      },
+      text: () => {
+        markUsed();
+        return Promise.resolve(body);
+      },
       json: () => {
+        markUsed();
         try {
           return Promise.resolve(JSON.parse(body));
         } catch (error) {
           return Promise.reject(error);
         }
       },
-      bytes: () => Promise.resolve(encodeBytes()),
+      bytes: () => {
+        markUsed();
+        return Promise.resolve(encodeBytes());
+      },
       arrayBuffer: () => {
+        markUsed();
         const bytes = encodeBytes();
         return Promise.resolve(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
       },
-      blob: () => Promise.resolve(new Blob([body], { type: contentType })),
+      blob: () => {
+        markUsed();
+        return Promise.resolve(new Blob([body], { type: contentType }));
+      },
       clone: () => buildResponse(),
     };
   };
@@ -332,18 +388,25 @@ class PhantomXMLHttpRequest {
   readonly HEADERS_RECEIVED = PhantomXMLHttpRequest.HEADERS_RECEIVED;
   readonly LOADING = PhantomXMLHttpRequest.LOADING;
   readonly DONE = PhantomXMLHttpRequest.DONE;
+  readonly upload = new PhantomXMLHttpRequestUpload();
 
   readyState: number = PhantomXMLHttpRequest.UNSENT;
   status = 0;
   statusText = "";
   responseText = "";
-  response = "";
+  response: unknown = "";
   responseURL = "";
   responseType = "";
+  withCredentials = false;
+  timeout = 0;
   onreadystatechange: XhrEventHandler = null;
+  onloadstart: XhrEventHandler = null;
+  onprogress: XhrEventHandler = null;
   onload: XhrEventHandler = null;
   onerror: XhrEventHandler = null;
   onabort: XhrEventHandler = null;
+  onloadend: XhrEventHandler = null;
+  ontimeout: XhrEventHandler = null;
 
   _method: string | null = null;
   _url: string | null = null;
@@ -351,11 +414,71 @@ class PhantomXMLHttpRequest {
   _responseHeaders: Record<string, string> = Object.create(null);
   _sent = false;
   _requestId: number | null = null;
+  _listeners: Map<string, XhrListenerRecord[]> = new Map();
 
-  _dispatch(type: "readystatechange" | "load" | "error" | "abort"): void {
+  addEventListener(
+    type: string,
+    listener: XhrEventListener | null | undefined,
+    options?: boolean | { once?: boolean; capture?: boolean },
+  ): void {
+    if (!listener || (typeof listener !== "function" && typeof listener.handleEvent !== "function")) {
+      return;
+    }
+    const eventType = String(type);
+    const once = typeof options === "object" && options !== null ? Boolean(options.once) : false;
+    let list = this._listeners.get(eventType);
+    if (!list) {
+      list = [];
+      this._listeners.set(eventType, list);
+    }
+    if (!list.some((item) => item.listener === listener)) {
+      list.push({ listener, once });
+    }
+  }
+
+  removeEventListener(type: string, listener: XhrEventListener | null | undefined): void {
+    const list = this._listeners.get(String(type));
+    if (!list || !listener) {
+      return;
+    }
+    const idx = list.findIndex((item) => item.listener === listener);
+    if (idx !== -1) {
+      list.splice(idx, 1);
+    }
+  }
+
+  dispatchEvent(event: XhrEvent): boolean {
+    const type = String(event?.type ?? "");
+    if (!type) {
+      return true;
+    }
+    this._dispatch(type as "readystatechange" | "loadstart" | "progress" | "load" | "error" | "abort" | "loadend" | "timeout");
+    return true;
+  }
+
+  overrideMimeType(_mime: string): void {}
+
+  _dispatch(
+    type: "readystatechange" | "loadstart" | "progress" | "load" | "error" | "abort" | "loadend" | "timeout",
+    extra?: { lengthComputable?: boolean; loaded?: number; total?: number },
+  ): void {
+    const event: XhrEvent = { type, target: this, currentTarget: this, ...extra };
     const handler = this[`on${type}`];
     if (typeof handler === "function") {
-      handler.call(this, { type, target: this, currentTarget: this });
+      handler.call(this, event);
+    }
+    const list = this._listeners.get(type);
+    if (list && list.length > 0) {
+      for (const record of [...list]) {
+        if (record.once) {
+          this.removeEventListener(type, record.listener);
+        }
+        if (typeof record.listener === "function") {
+          record.listener.call(this, event);
+        } else {
+          record.listener.handleEvent(event);
+        }
+      }
     }
   }
 
@@ -374,7 +497,7 @@ class PhantomXMLHttpRequest {
     this.status = 0;
     this.statusText = "";
     this.responseText = "";
-    this.response = "";
+    this.response = this.responseType === "json" ? null : "";
     this.responseURL = "";
     this._requestHeaders = Object.create(null);
     this._responseHeaders = Object.create(null);
@@ -403,29 +526,85 @@ class PhantomXMLHttpRequest {
     if (this.readyState !== PhantomXMLHttpRequest.OPENED || this._sent) {
       throw new Error("send() requires an opened, unsent XMLHttpRequest");
     }
-    if (body !== undefined && body !== null && typeof body !== "string") {
-      throw new TypeError("PhantomCurl XMLHttpRequest currently supports string request bodies only");
-    }
 
-    const id = ++nextXhrId;
     const headers: Record<string, string> = Object.create(null);
     for (const name of Object.keys(this._requestHeaders)) {
       headers[name] = this._requestHeaders[name];
     }
-    if (typeof body === "string" && !hasHeaderCaseInsensitive(headers, "content-type")) {
-      headers["content-type"] = "text/plain;charset=UTF-8";
-    }
+
+    const enqueue = (serializedBody: string | null, finalHeaders: Record<string, string>): void => {
+      const id = ++nextXhrId;
+      this._requestId = id;
+      xhrInstances[id] = this;
+      pendingXhrs.push({
+        id,
+        url: this._url ?? "",
+        method: this._method ?? "GET",
+        headers: finalHeaders,
+        body: serializedBody,
+      });
+      this._dispatch("loadstart");
+    };
 
     this._sent = true;
-    this._requestId = id;
-    xhrInstances[id] = this;
-    pendingXhrs.push({
-      id,
-      url: this._url ?? "",
-      method: this._method ?? "GET",
-      headers,
-      body: body === undefined ? null : body,
-    });
+
+    if (body === undefined || body === null) {
+      enqueue(null, headers);
+      return;
+    }
+
+    if (typeof body === "string") {
+      if (!hasHeaderCaseInsensitive(headers, "content-type")) {
+        headers["content-type"] = "text/plain;charset=UTF-8";
+      }
+      enqueue(body, headers);
+      return;
+    }
+
+    if (body instanceof FormData) {
+      const serialized = serializeFormData(body, headers);
+      enqueue(serialized.body, serialized.headers);
+      return;
+    }
+
+    if (body instanceof URLSearchParams) {
+      if (!hasHeaderCaseInsensitive(headers, "content-type")) {
+        headers["content-type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+      }
+      enqueue(body.toString(), headers);
+      return;
+    }
+
+    if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) {
+      const bytes = body instanceof ArrayBuffer
+        ? new Uint8Array(body)
+        : new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+      enqueue(new TextDecoder().decode(bytes), headers);
+      return;
+    }
+
+    if (typeof Blob !== "undefined" && body instanceof Blob) {
+      if (body.type && !hasHeaderCaseInsensitive(headers, "content-type")) {
+        headers["content-type"] = body.type;
+      }
+      body.text().then(
+        (text) => {
+          if (this._sent) {
+            enqueue(text, headers);
+          }
+        },
+        () => {
+          this._sent = false;
+          this._setReadyState(PhantomXMLHttpRequest.DONE);
+          this._dispatch("error");
+          this._dispatch("loadend");
+        },
+      );
+      return;
+    }
+
+    this._sent = false;
+    throw new TypeError("PhantomCurl XMLHttpRequest received an unsupported request body type");
   }
 
   abort(): void {
@@ -443,6 +622,7 @@ class PhantomXMLHttpRequest {
     if (this.readyState !== PhantomXMLHttpRequest.UNSENT) {
       this._setReadyState(PhantomXMLHttpRequest.DONE);
       this._dispatch("abort");
+      this._dispatch("loadend");
     }
   }
 
@@ -500,20 +680,48 @@ export function completeXhr(id: number, result: CompletedNetworkResult): void {
     xhr.status = 0;
     xhr.statusText = "";
     xhr.responseText = "";
-    xhr.response = "";
+    xhr.response = xhr.responseType === "json" ? null : "";
     xhr._setReadyState(PhantomXMLHttpRequest.DONE);
     xhr._dispatch("error");
+    xhr._dispatch("loadend");
     return;
   }
 
+  const text = result.text ?? "";
   xhr.status = result.status ?? 0;
-  xhr.statusText = "";
+  xhr.statusText = xhr.status === 200 ? "OK" : "";
   xhr.responseURL = result.url ?? "";
   xhr._responseHeaders = result.headers ?? Object.create(null);
   xhr._setReadyState(PhantomXMLHttpRequest.HEADERS_RECEIVED);
-  xhr.responseText = result.text ?? "";
-  xhr.response = result.text ?? "";
+
+  const responseType = String(xhr.responseType || "").toLowerCase();
+  if (responseType === "" || responseType === "text") {
+    xhr.responseText = text;
+    xhr.response = text;
+  } else if (responseType === "json") {
+    xhr.responseText = text;
+    try {
+      xhr.response = text ? JSON.parse(text) : null;
+    } catch {
+      xhr.response = null;
+    }
+  } else if (responseType === "arraybuffer") {
+    xhr.responseText = "";
+    const bytes = new TextEncoder().encode(text);
+    xhr.response = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  } else if (responseType === "blob") {
+    xhr.responseText = "";
+    const contentType = xhr.getResponseHeader("content-type") ?? "";
+    xhr.response = new Blob([text], { type: contentType });
+  } else {
+    xhr.responseText = text;
+    xhr.response = text;
+  }
+
+  const byteLen = new TextEncoder().encode(text).byteLength;
   xhr._setReadyState(PhantomXMLHttpRequest.LOADING);
+  xhr._dispatch("progress", { lengthComputable: true, loaded: byteLen, total: byteLen });
   xhr._setReadyState(PhantomXMLHttpRequest.DONE);
-  xhr._dispatch("load");
+  xhr._dispatch("load", { lengthComputable: true, loaded: byteLen, total: byteLen });
+  xhr._dispatch("loadend", { lengthComputable: true, loaded: byteLen, total: byteLen });
 }
