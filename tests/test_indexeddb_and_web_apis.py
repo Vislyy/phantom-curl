@@ -318,3 +318,70 @@ def test_cache_storage_cookie_store_locks_xpath_forms_and_dom_wave2(wave2_server
     assert data["chromePresent"] is True
     assert data["voicesCount"] == 0
     assert data["docSelectionOk"] is True
+
+
+def test_document_collections_table_dom_css_houdini_and_navigator_wave3(
+    wave2_server_url: str,
+) -> None:
+    with PhantomClient(StealthConfig(impersonate="chrome")) as client:
+        with client.new_page() as page:
+            page.goto(f"{wave2_server_url}/web-storage-and-dom")
+            page.run_event_loop(timeout=0.3)
+            result = page.evaluate(
+                """
+                (() => {
+                    const tbl = document.createElement("table");
+                    const r0 = tbl.insertRow();
+                    const c0 = r0.insertCell();
+                    c0.textContent = "A";
+                    const c1 = r0.insertCell();
+                    c1.textContent = "B";
+                    const r1 = tbl.insertRow();
+                    r1.insertCell().textContent = "C";
+                    document.body.appendChild(tbl);
+                    const rowCountBefore = tbl.rows.length;
+                    const cellCountBefore = r0.cells.length;
+                    const r1Idx = r1.rowIndex;
+                    r0.deleteCell(0);
+                    tbl.deleteRow(1);
+
+                    CSS.registerProperty({ name: "--brand", syntax: "<color>", inherits: true, initialValue: "#000" });
+
+                    let geoErrCode = null;
+                    navigator.geolocation.getCurrentPosition(() => {}, (e) => { geoErrCode = e.code; });
+
+                    return {
+                        scriptsCount: document.scripts.length,
+                        formsCount: document.forms.length,
+                        imagesCount: document.images.length,
+                        rowCountBefore,
+                        rowCountAfter: tbl.rows.length,
+                        cellCountBefore,
+                        cellCountAfter: r0.cells.length,
+                        remainingCellText: r0.cells[0].textContent,
+                        r1Idx,
+                        geoErrCode,
+                        vibrateRes: navigator.vibrate(100),
+                        gamepadsLen: navigator.getGamepads().length,
+                        canShareRes: navigator.canShare({ title: "x" }),
+                        product: navigator.product,
+                    };
+                })()
+                """
+            )
+            assert page.script_errors == []
+            assert result["scriptsCount"] >= 1
+            assert result["formsCount"] == 1
+            assert result["imagesCount"] == 1
+            assert result["rowCountBefore"] == 2
+            assert result["rowCountAfter"] == 1
+            assert result["cellCountBefore"] == 2
+            assert result["cellCountAfter"] == 1
+            assert result["remainingCellText"] == "B"
+            assert result["r1Idx"] == 1
+            assert result["geoErrCode"] == 1
+            assert result["vibrateRes"] is False
+            assert result["gamepadsLen"] == 0
+            assert result["canShareRes"] is False
+            assert result["product"] == "Gecko"
+

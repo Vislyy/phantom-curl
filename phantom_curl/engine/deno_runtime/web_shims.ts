@@ -1310,6 +1310,55 @@ export function installWebShims(): void {
     });
     defineNav("plugins", pluginsProxy);
     defineNav("mimeTypes", mimeTypesProxy);
+    defineNav("product", "Gecko");
+    defineNav("productSub", "20030107");
+    defineNav("appCodeName", "Mozilla");
+    defineNav("vibrate", () => false);
+    defineNav("getGamepads", () => []);
+    defineNav("canShare", () => false);
+    defineNav("share", () => Promise.reject(new DOMException("Share not allowed", "NotAllowedError")));
+    defineNav("geolocation", {
+      getCurrentPosition(_success: unknown, error?: unknown): void {
+        if (typeof error === "function") {
+          (error as (err: { code: number; message: string; PERMISSION_DENIED: number }) => void)({
+            code: 1,
+            message: "User denied Geolocation",
+            PERMISSION_DENIED: 1,
+          });
+        }
+      },
+      watchPosition(_success: unknown, error?: unknown): number {
+        if (typeof error === "function") {
+          (error as (err: { code: number; message: string; PERMISSION_DENIED: number }) => void)({
+            code: 1,
+            message: "User denied Geolocation",
+            PERMISSION_DENIED: 1,
+          });
+        }
+        return 0;
+      },
+      clearWatch(): void {},
+    });
+    defineNav("wakeLock", {
+      request: () =>
+        Promise.resolve({
+          released: false,
+          type: "screen",
+          onrelease: null,
+          release() {
+            this.released = true;
+            return Promise.resolve();
+          },
+          addEventListener: () => {},
+          removeEventListener: () => {},
+        }),
+    });
+    defineNav("credentials", {
+      get: () => Promise.resolve(null),
+      create: () => Promise.resolve(null),
+      store: () => Promise.resolve(),
+      preventSilentAccess: () => Promise.resolve(),
+    });
     const uaBrands = [
       { brand: "Google Chrome", version: "131" },
       { brand: "Chromium", version: "131" },
@@ -1523,6 +1572,9 @@ export function installElementAndDocumentShims(rawWindow: Record<string, unknown
     }
     if (typeof elemProto.requestPointerLock !== "function") {
       elemProto.requestPointerLock = () => {};
+    }
+    if (typeof elemProto.scrollIntoViewIfNeeded !== "function") {
+      elemProto.scrollIntoViewIfNeeded = () => {};
     }
     if (typeof elemProto.setHTMLUnsafe !== "function") {
       elemProto.setHTMLUnsafe = function (this: { innerHTML?: string }, html: string): void {
@@ -2389,7 +2441,236 @@ export function installElementAndDocumentShims(rawWindow: Record<string, unknown
       }
     }
 
-    // --- Document metadata, XPath, fullscreen, FontFaceSet & styleSheets ---
+    // 7. HTMLTableElement & HTMLTableRowElement DOM APIs (`rows`, `insertRow`, `deleteRow`, `cells`, `insertCell`, `deleteCell`)
+    const makeHtmlCollection = (items: ElementLike[]): ElementLike[] & {
+      item(idx: number): ElementLike | null;
+      namedItem(name: string): ElementLike | null;
+    } => {
+      const col = Object.assign(items, {
+        item(idx: number): ElementLike | null {
+          return idx >= 0 && idx < items.length ? items[idx] : null;
+        },
+        namedItem(name: string): ElementLike | null {
+          const key = String(name);
+          return items.find((el) => el.getAttribute?.("id") === key || el.getAttribute?.("name") === key) ?? null;
+        },
+      });
+      for (const el of items) {
+        const key = el.getAttribute?.("id") || el.getAttribute?.("name");
+        if (key && !(key in col)) {
+          (col as unknown as Record<string, unknown>)[key] = el;
+        }
+      }
+      return col;
+    };
+
+    type DomTableNode = ElementLike & {
+      appendChild?(node: unknown): unknown;
+      insertBefore?(node: unknown, ref: unknown): unknown;
+      removeChild?(node: unknown): unknown;
+      querySelector?(selector: string): DomTableNode | null;
+    };
+
+    const tableProto = Object.getPrototypeOf(doc.createElement("table")) as Record<string, unknown> | null;
+    if (tableProto && tableProto !== Object.prototype) {
+      if (!Object.getOwnPropertyDescriptor(tableProto, "rows")) {
+        Object.defineProperty(tableProto, "rows", {
+          configurable: true,
+          enumerable: true,
+          get(this: DomTableNode) {
+            return makeHtmlCollection(Array.from(this.querySelectorAll?.("tr") ?? []));
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(tableProto, "tBodies")) {
+        Object.defineProperty(tableProto, "tBodies", {
+          configurable: true,
+          enumerable: true,
+          get(this: DomTableNode) {
+            return makeHtmlCollection(Array.from(this.querySelectorAll?.("tbody") ?? []));
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(tableProto, "tHead")) {
+        Object.defineProperty(tableProto, "tHead", {
+          configurable: true,
+          enumerable: true,
+          get(this: DomTableNode) {
+            return this.querySelector?.("thead") ?? null;
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(tableProto, "tFoot")) {
+        Object.defineProperty(tableProto, "tFoot", {
+          configurable: true,
+          enumerable: true,
+          get(this: DomTableNode) {
+            return this.querySelector?.("tfoot") ?? null;
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(tableProto, "caption")) {
+        Object.defineProperty(tableProto, "caption", {
+          configurable: true,
+          enumerable: true,
+          get(this: DomTableNode) {
+            return this.querySelector?.("caption") ?? null;
+          },
+        });
+      }
+      if (typeof tableProto.createTHead !== "function") {
+        tableProto.createTHead = function (this: DomTableNode) {
+          const existing = this.querySelector?.("thead");
+          if (existing) return existing;
+          const thead = doc.createElement!("thead");
+          this.insertBefore?.(thead, (this as unknown as { firstChild?: unknown }).firstChild ?? null);
+          return thead;
+        };
+      }
+      if (typeof tableProto.deleteTHead !== "function") {
+        tableProto.deleteTHead = function (this: DomTableNode) {
+          const existing = this.querySelector?.("thead");
+          if (existing) (existing.parentNode as DomTableNode | null)?.removeChild?.(existing);
+        };
+      }
+      if (typeof tableProto.createTFoot !== "function") {
+        tableProto.createTFoot = function (this: DomTableNode) {
+          const existing = this.querySelector?.("tfoot");
+          if (existing) return existing;
+          const tfoot = doc.createElement!("tfoot");
+          this.appendChild?.(tfoot);
+          return tfoot;
+        };
+      }
+      if (typeof tableProto.deleteTFoot !== "function") {
+        tableProto.deleteTFoot = function (this: DomTableNode) {
+          const existing = this.querySelector?.("tfoot");
+          if (existing) (existing.parentNode as DomTableNode | null)?.removeChild?.(existing);
+        };
+      }
+      if (typeof tableProto.createTBody !== "function") {
+        tableProto.createTBody = function (this: DomTableNode) {
+          const tbody = doc.createElement!("tbody");
+          this.appendChild?.(tbody);
+          return tbody;
+        };
+      }
+      if (typeof tableProto.createCaption !== "function") {
+        tableProto.createCaption = function (this: DomTableNode) {
+          const existing = this.querySelector?.("caption");
+          if (existing) return existing;
+          const cap = doc.createElement!("caption");
+          this.insertBefore?.(cap, (this as unknown as { firstChild?: unknown }).firstChild ?? null);
+          return cap;
+        };
+      }
+      if (typeof tableProto.deleteCaption !== "function") {
+        tableProto.deleteCaption = function (this: DomTableNode) {
+          const existing = this.querySelector?.("caption");
+          if (existing) (existing.parentNode as DomTableNode | null)?.removeChild?.(existing);
+        };
+      }
+      if (typeof tableProto.insertRow !== "function") {
+        tableProto.insertRow = function (this: DomTableNode, index = -1) {
+          const rows = Array.from(this.querySelectorAll?.("tr") ?? []);
+          const tr = doc.createElement!("tr");
+          const idx = Math.trunc(Number(index));
+          if (idx === -1 || idx >= rows.length) {
+            let tbody = this.querySelector?.("tbody");
+            if (!tbody) {
+              tbody = doc.createElement!("tbody") as DomTableNode;
+              this.appendChild?.(tbody);
+            }
+            tbody.appendChild?.(tr);
+          } else {
+            const ref = rows[Math.max(0, idx)];
+            (ref.parentNode as DomTableNode | null)?.insertBefore?.(tr, ref);
+          }
+          return tr;
+        };
+      }
+      if (typeof tableProto.deleteRow !== "function") {
+        tableProto.deleteRow = function (this: DomTableNode, index: number) {
+          const rows = Array.from(this.querySelectorAll?.("tr") ?? []);
+          const idx = Math.trunc(Number(index));
+          const resolved = idx === -1 ? rows.length - 1 : idx;
+          if (resolved >= 0 && resolved < rows.length) {
+            const target = rows[resolved];
+            (target.parentNode as DomTableNode | null)?.removeChild?.(target);
+          }
+        };
+      }
+    }
+
+    const trProto = Object.getPrototypeOf(doc.createElement("tr")) as Record<string, unknown> | null;
+    if (trProto && trProto !== Object.prototype) {
+      if (!Object.getOwnPropertyDescriptor(trProto, "cells")) {
+        Object.defineProperty(trProto, "cells", {
+          configurable: true,
+          enumerable: true,
+          get(this: DomTableNode) {
+            return makeHtmlCollection(Array.from(this.querySelectorAll?.("td, th") ?? []));
+          },
+        });
+      }
+      if (!Object.getOwnPropertyDescriptor(trProto, "rowIndex")) {
+        Object.defineProperty(trProto, "rowIndex", {
+          configurable: true,
+          enumerable: true,
+          get(this: DomTableNode): number {
+            let cur: ElementLike | null = this.parentElement ?? null;
+            while (cur && String(cur.tagName ?? "").toUpperCase() !== "TABLE") {
+              cur = cur.parentElement ?? null;
+            }
+            if (!cur?.querySelectorAll) return -1;
+            return Array.from(cur.querySelectorAll("tr")).indexOf(this);
+          },
+        });
+      }
+      if (typeof trProto.insertCell !== "function") {
+        trProto.insertCell = function (this: DomTableNode, index = -1) {
+          const cells = Array.from(this.querySelectorAll?.("td, th") ?? []);
+          const td = doc.createElement!("td");
+          const idx = Math.trunc(Number(index));
+          if (idx === -1 || idx >= cells.length) {
+            this.appendChild?.(td);
+          } else {
+            this.insertBefore?.(td, cells[Math.max(0, idx)]);
+          }
+          return td;
+        };
+      }
+      if (typeof trProto.deleteCell !== "function") {
+        trProto.deleteCell = function (this: DomTableNode, index: number) {
+          const cells = Array.from(this.querySelectorAll?.("td, th") ?? []);
+          const idx = Math.trunc(Number(index));
+          const resolved = idx === -1 ? cells.length - 1 : idx;
+          if (resolved >= 0 && resolved < cells.length) {
+            this.removeChild?.(cells[resolved]);
+          }
+        };
+      }
+    }
+
+    // --- Document metadata, collections, XPath, fullscreen, FontFaceSet & styleSheets ---
+    if (doc) {
+      const defineDocCollection = (name: string, selector: string): void => {
+        if (name in doc) return;
+        Object.defineProperty(doc, name, {
+          configurable: true,
+          enumerable: true,
+          get: () => makeHtmlCollection(Array.from(doc.querySelectorAll?.(selector) ?? [])),
+        });
+      };
+      defineDocCollection("scripts", "script");
+      defineDocCollection("forms", "form");
+      defineDocCollection("images", "img");
+      defineDocCollection("links", "a[href], area[href]");
+      defineDocCollection("anchors", "a[name]");
+      defineDocCollection("embeds", "embed");
+      defineDocCollection("plugins", "embed");
+    }
+
     const docCtor = rawWindow.Document as Record<string, unknown> | undefined;
     if (docCtor && typeof docCtor.parseHTMLUnsafe !== "function") {
       docCtor.parseHTMLUnsafe = (html: string): unknown => {

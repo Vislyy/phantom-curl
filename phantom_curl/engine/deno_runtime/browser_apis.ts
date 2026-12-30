@@ -878,6 +878,7 @@ function cssEscape(value: unknown): string {
 
 const CSS_API = {
   escape: cssEscape,
+  registerProperty(_definition?: Record<string, unknown>): void {},
   supports(propertyOrCondition: unknown, value?: unknown): boolean {
     const first = String(propertyOrCondition ?? "").trim();
     if (!first) {
